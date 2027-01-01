@@ -689,7 +689,7 @@ def collect_cfg_resources():
     files = sorted(glob.glob(os.path.join(cfg_dir, "*.json")) + glob.glob(os.path.join(cfg_dir, "*.yaml")))
     for fp in files:
         svc = os.path.splitext(os.path.basename(fp))[0]
-        if skip_svc and svc == skip_svc:
+        if skip_svc and (svc == skip_svc or (svc.startswith("failover-") and f"dagger-{svc}" == skip_svc)):
             continue
         try:
             txt = open(fp, encoding="utf-8", errors="ignore").read()
@@ -702,6 +702,13 @@ def collect_cfg_resources():
             except Exception:
                 doc = None
         if isinstance(doc, dict):
+            if "listen_port" in doc and "backends" in doc:
+                try:
+                    p = int(doc.get("listen_port"))
+                    if 1 <= p <= 65535:
+                        ports.setdefault(p, f"failover {svc}")
+                except Exception:
+                    pass
             tr = str(doc.get("transport", ""))
             for lst in (doc.get("listeners") or []):
                 if not isinstance(lst, dict):
@@ -740,11 +747,15 @@ def collect_cfg_resources():
                 if tname:
                     tun_names.setdefault(tname, svc)
         else:
-            # YAML scan (paqet / yaml configs)
+            # YAML scan (paqet / wattun / gost / yaml configs)
             for m in re.finditer(r'(?m)^\s*(?:listen|origin_bind):\s*"?([^"\n]+)"?\s*$', txt):
                 add_port_from_addr(m.group(1), ports, f"service {svc}")
             for m in re.finditer(r'(?m)^\s*-\s*listen:\s*"?([^"\n]+)"?\s*$', txt):
                 add_port_from_addr(m.group(1), ports, f"service {svc} forward")
+            chain_m = re.search(r'(?m)^chains:\s*$', txt)
+            svc_txt = txt[:chain_m.start()] if chain_m else txt
+            for m in re.finditer(r'(?m)^\s+addr:\s*["\x27]?((?:0\.0\.0\.0|\*|\[::\])?:\d{1,5})["\x27]?\s*$', svc_txt):
+                add_port_from_addr(m.group(1), ports, f"service {svc}")
             in_listen = False
             for ln in txt.splitlines():
                 if re.match(r'^listen:\s*$', ln):
@@ -2484,7 +2495,7 @@ ask_gost_settings() {
 }
 
 _gost_normalize_ports() {
-    local raw norm parsed ptype pbind ptarget
+    local raw norm parsed ptype pbind ptarget entry
     local -a out=()
     for raw in "$@"; do
         raw="${raw#"${raw%%[![:space:]]*}"}"
@@ -2494,7 +2505,12 @@ _gost_normalize_ports() {
         norm="${raw/:/=}"
         parsed=$(parse_port_entry "$norm") || return 1
         IFS='|' read -r ptype pbind ptarget <<< "$parsed"
-        out+=("${pbind}:${ptarget}")
+        case "$ptype" in
+            udp)  entry="${pbind}:${ptarget}/udp" ;;
+            both) entry="${pbind}:${ptarget}/both" ;;
+            *)    entry="${pbind}:${ptarget}" ;;
+        esac
+        out+=("$entry")
     done
     [ "${#out[@]}" -gt 0 ] || return 1
     local IFS=','
@@ -2509,10 +2525,13 @@ write_server_config_gost() {
     shift 7
     local port_specs
     port_specs=$(_gost_normalize_ports "$@") || error "Invalid port mapping for GOST; config unchanged."
+    if [ "$rev" != "true" ] && [ -z "${peer_ip// /}" ]; then
+        error "Exit peer IP is required for GOST forward mode; config unchanged."
+    fi
     GOST_PORT_SPECS="$port_specs"
     GS_PID="$PAIR_PROFILE_ID" GS_PEER="$peer_ip" GS_PORT="$port" GS_PSK="$psk" \
     GS_TR="$tr" GS_REV="$rev" GS_UDP="$udp" GS_SNI="$sni" GS_PORTS="$port_specs" \
-    python3 - "$CONFIG" <<'PY'
+    python3 - "$CONFIG" <<'PY' || error "Failed to write GOST server config."
 import json, os, sys
 e = os.environ
 tr = e["GS_TR"].strip()
@@ -2530,27 +2549,17 @@ def fmt_hp(host, p):
         h = h[1:-1]
     return f"[{h}]:{p}" if ":" in h else f"{h}:{p}"
 
-def parse_ports(s):
-    out = []
+def iter_normalized_ports(s):
     for item in s.split(","):
         item = item.strip()
         if not item:
             continue
+        proto = "tcp"
         if "/" in item:
             item, proto = item.rsplit("/", 1)
-            if proto.strip().lower() not in ("tcp", "udp", "both", "any"):
-                raise ValueError(f"Unsupported port proto: {proto}")
-        if "=" in item:
-            l, r = item.split("=", 1)
-        elif ":" in item:
-            l, r = item.split(":", 1)
-        else:
-            l, r = item, item
-        li, ri = int(l.strip()), int(r.strip())
-        if not (1 <= li <= 65535 and 1 <= ri <= 65535):
-            raise ValueError(f"Port out of range: {li}:{ri}")
-        out.append((li, ri))
-    return out
+            proto = proto.strip().lower()
+        l, r = item.split(":", 1)
+        yield int(l), int(r), proto
 
 lines = [
     f'# DaggerConnect gost | profile_id: {e["GS_PID"]} | tr: {tr} | rev: {str(rev).lower()} | udp: {str(udp).lower()}',
@@ -2574,21 +2583,24 @@ if rev:
     ]
 else:
     lines.append("services:")
-    for lp, rp in parse_ports(e["GS_PORTS"]):
-        lines += [
-            f"  - name: fwd-tcp-{lp}",
-            f'    addr: "0.0.0.0:{lp}"',
-            "    handler:",
-            "      type: tcp",
-            "      chain: dagger-chain",
-            "    listener:",
-            "      type: tcp",
-            "    forwarder:",
-            "      nodes:",
-            f"        - name: target-{rp}",
-            f'          addr: "127.0.0.1:{rp}"',
-        ]
-        if udp:
+    for lp, rp, proto in iter_normalized_ports(e["GS_PORTS"]):
+        do_tcp = proto in ("tcp", "both")
+        do_udp = (proto in ("udp", "both")) or (proto == "tcp" and udp)
+        if do_tcp:
+            lines += [
+                f"  - name: fwd-tcp-{lp}",
+                f'    addr: "0.0.0.0:{lp}"',
+                "    handler:",
+                "      type: tcp",
+                "      chain: dagger-chain",
+                "    listener:",
+                "      type: tcp",
+                "    forwarder:",
+                "      nodes:",
+                f"        - name: target-{rp}",
+                f'          addr: "127.0.0.1:{rp}"',
+            ]
+        if do_udp:
             lines += [
                 f"  - name: fwd-udp-{lp}",
                 f'    addr: "0.0.0.0:{lp}"',
@@ -2631,7 +2643,12 @@ else:
             "                # Self-signed compatibility; pin CA/cert if required.",
             "                secure: false",
         ]
-open(sys.argv[1], "w", encoding="utf-8").write("\n".join(lines) + "\n")
+out_path = sys.argv[1]
+tmp_path = out_path + ".tmp"
+with open(tmp_path, "w", encoding="utf-8") as fh:
+    fh.write("\n".join(lines) + "\n")
+os.chmod(tmp_path, 0o600)
+os.replace(tmp_path, out_path)
 PY
 }
 
@@ -2640,9 +2657,16 @@ PY
 # Reverse: rtcp/rudp forwarders -> chain(relay+<tr) -> Entry:<port>
 write_client_config_gost() {
     local port="$1" psk="$2" tr="$3" rev="$4" udp="$5" sni="$6" entry_ip="${7:-}" port_specs="${8:-}"
+    local norm_specs=""
+    if [ "$rev" = "true" ]; then
+        [ -n "${entry_ip// /}" ] || error "Entry IP is required for GOST reverse client mode; config unchanged."
+        local -a _raw_ports=()
+        IFS=',' read -ra _raw_ports <<< "$port_specs"
+        norm_specs=$(_gost_normalize_ports "${_raw_ports[@]}") || error "Invalid or empty mapped ports for GOST reverse mode; config unchanged."
+    fi
     GS_PID="$PAIR_PROFILE_ID" GS_PORT="$port" GS_PSK="$psk" GS_TR="$tr" \
-    GS_REV="$rev" GS_UDP="$udp" GS_SNI="$sni" GS_ENTRY="$entry_ip" GS_PORTS="$port_specs" \
-    python3 - "$CONFIG" <<'PY'
+    GS_REV="$rev" GS_UDP="$udp" GS_SNI="$sni" GS_ENTRY="$entry_ip" GS_PORTS="$norm_specs" \
+    python3 - "$CONFIG" <<'PY' || error "Failed to write GOST client config."
 import json, os, sys
 e = os.environ
 tr = e["GS_TR"].strip()
@@ -2660,27 +2684,17 @@ def fmt_hp(host, p):
         h = h[1:-1]
     return f"[{h}]:{p}" if ":" in h else f"{h}:{p}"
 
-def parse_ports(s):
-    out = []
+def iter_normalized_ports(s):
     for item in s.split(","):
         item = item.strip()
         if not item:
             continue
+        proto = "tcp"
         if "/" in item:
             item, proto = item.rsplit("/", 1)
-            if proto.strip().lower() not in ("tcp", "udp", "both", "any"):
-                raise ValueError(f"Unsupported port proto: {proto}")
-        if "=" in item:
-            l, r = item.split("=", 1)
-        elif ":" in item:
-            l, r = item.split(":", 1)
-        else:
-            l, r = item, item
-        li, ri = int(l.strip()), int(r.strip())
-        if not (1 <= li <= 65535 and 1 <= ri <= 65535):
-            raise ValueError(f"Port out of range: {li}:{ri}")
-        out.append((li, ri))
-    return out
+            proto = proto.strip().lower()
+        l, r = item.split(":", 1)
+        yield int(l), int(r), proto
 
 lines = [
     f'# DaggerConnect gost | profile_id: {e["GS_PID"]} | tr: {tr} | rev: {str(rev).lower()} | udp: {str(udp).lower()}',
@@ -2688,23 +2702,28 @@ lines = [
     "  level: warn",
 ]
 if rev:
-    ports = parse_ports(e.get("GS_PORTS", ""))
+    ports = list(iter_normalized_ports(e.get("GS_PORTS", "")))
+    if not ports:
+        raise ValueError("No mapped ports for GOST reverse mode")
     lines.append("services:")
-    for lp, rp in ports:
-        lines += [
-            f"  - name: rev-tcp-{lp}",
-            f'    addr: "0.0.0.0:{lp}"',
-            "    handler:",
-            "      type: rtcp",
-            "    listener:",
-            "      type: rtcp",
-            "      chain: dagger-chain",
-            "    forwarder:",
-            "      nodes:",
-            f"        - name: target-{rp}",
-            f'          addr: "127.0.0.1:{rp}"',
-        ]
-        if udp:
+    for lp, rp, proto in ports:
+        do_tcp = proto in ("tcp", "both")
+        do_udp = (proto in ("udp", "both")) or (proto == "tcp" and udp)
+        if do_tcp:
+            lines += [
+                f"  - name: rev-tcp-{lp}",
+                f'    addr: "0.0.0.0:{lp}"',
+                "    handler:",
+                "      type: rtcp",
+                "    listener:",
+                "      type: rtcp",
+                "      chain: dagger-chain",
+                "    forwarder:",
+                "      nodes:",
+                f"        - name: target-{rp}",
+                f'          addr: "127.0.0.1:{rp}"',
+            ]
+        if do_udp:
             lines += [
                 f"  - name: rev-udp-{lp}",
                 f'    addr: "0.0.0.0:{lp}"',
@@ -2760,7 +2779,12 @@ else:
         "    listener:",
         f"      type: {tr}",
     ]
-open(sys.argv[1], "w", encoding="utf-8").write("\n".join(lines) + "\n")
+out_path = sys.argv[1]
+tmp_path = out_path + ".tmp"
+with open(tmp_path, "w", encoding="utf-8") as fh:
+    fh.write("\n".join(lines) + "\n")
+os.chmod(tmp_path, 0o600)
+os.replace(tmp_path, out_path)
 PY
 }
 
@@ -5414,9 +5438,9 @@ assert re.search(r"(?m)^services:\s*$", txt)
 assert re.search(r'(?m)^\s+addr:\s*"[^"]+"', txt)
 assert re.search(r"(?m)^\s+handler:\s*$", txt)
 assert re.search(r"(?m)^\s+listener:\s*$", txt)
-if any(k in txt for k in ("fwd-tcp-", "fwd-udp-", "rev-tcp-", "rev-udp-")):
+if re.search(r"(?m)^\s*-\s*name:\s*(?:fwd|rev)-(?:tcp|udp)-", txt):
     assert re.search(r"(?m)^chains:\s*$", txt)
-assert re.search(r"(?m)^\s+password:\s*", txt)
+assert re.search(r'(?m)^[ \t]+password:[ \t]*(?:"[^"]+"|\x27[^\x27]+\x27|[^\s"\x27#]+)', txt)
 PY
             then
                 if [ -f "${CONFIG}.prev" ]; then
@@ -6056,7 +6080,7 @@ install_server() {
     ui_box_kv "PSK" "${PSK}" "$C_OK" 13
     ui_box_kv "Config" "${CONFIG}" "$C_MUTED" 13
     if [ "${AUTO_RESTART_HOURS:-0}" -gt 0 ] 2>/dev/null; then
-        ui_box_kv "Schedule" "Every ${AUTO_RESTART_HOURS}h (at :00) + cache clear" "$C_GOLD" 13
+        ui_box_kv "Schedule" "Every ${AUTO_RESTART_HOURS}h (at :00) + route cache flush" "$C_GOLD" 13
     fi
     if [ "$SOCKS5_ENABLED" = "true" ]; then
         ui_box_kv "SOCKS5" "${SOCKS5_BIND}" "$C_ACCENT" 13
@@ -6103,6 +6127,14 @@ install_server() {
     if [ "$TRANSPORT" = "tun" ]; then
         info "TUN       : ${TUN_NAME} (${TUN_ENCAP}/${TUN_PROFILE}) ${TUN_LOCAL_ADDR} <-> ${TUN_REMOTE_ADDR}"
         info "Wire IP   : ${TUN_LOCAL_IP} -> ${TUN_PEER_IP}"
+    fi
+    if [ "$TRANSPORT" = "gost" ]; then
+        if [ "${GOST_REVERSE:-false}" = "true" ]; then
+            info "GOST      : ${GOST_TRANSPORT} | reverse (Entry listens on :${PORT}) | udp=${GOST_UDP:-false}"
+        else
+            info "GOST      : ${GOST_TRANSPORT} | forward -> ${GOST_PEER_IP}:${PORT} | udp=${GOST_UDP:-false}"
+            info "Mapped    : ${GOST_PORT_SPECS:-none}"
+        fi
     fi
     if [ "$TRANSPORT" = "wattun" ]; then
         if [ "${WATTUN_REVERSE:-false}" = "true" ]; then
@@ -6858,9 +6890,9 @@ def inspect_one(cfg_path, unit_path):
         g_tr = m_tr.group(1) if m_tr else "h2"
         g_rv = (m_rv.group(1) == "true") if m_rv else False
         transport = f"gost/{g_tr}" + (" (rev)" if g_rv else "")
-        role = "server" if ("fwd-tcp-" in text or "bind: true" in text) else "client"
-        chain_idx = text.find("\nchains:")
-        m_peer = re.search(r'addr:\s*"([^"]+)"', text[chain_idx:]) if chain_idx != -1 else None
+        role = "server" if (re.search(r"(?m)^\s*-\s*name:\s*fwd-(?:tcp|udp)-", text) or re.search(r"(?m)^\s+bind:\s*true\b", text)) else "client"
+        chain_m = re.search(r"(?m)^chains:\s*$", text)
+        m_peer = re.search(r'addr:\s*"([^"]+)"', text[chain_m.end():]) if chain_m else None
         if m_peer:
             endpoint = f"-> {m_peer.group(1)}"
         else:
@@ -7057,8 +7089,12 @@ delete_single_service() {
     rm -f "${CONFIG_DIR}/.${svc_name}.scepter.sock"
     [ -n "$cfg" ] && rm -f "${cfg}.bak" "${cfg}.prev"
     if [[ "$svc_name" == dagger-failover-* ]]; then
-        local fo_name="${svc_name#dagger-failover-}"
+        local fo_name="${svc_name#dagger-failover-}" fo_sf=""
+        if [ -f "${CONFIG_DIR}/failover-${fo_name}.json" ]; then
+            fo_sf=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(d.get("state_file","") if isinstance(d,dict) else "")' "${CONFIG_DIR}/failover-${fo_name}.json" 2>/dev/null || true)
+        fi
         rm -f "${CONFIG_DIR}/failover-${fo_name}.json" "${CONFIG_DIR}/failover-${fo_name}.json.bak" "${FAILOVER_STATE_DIR}/${fo_name}.json"
+        [ -n "$fo_sf" ] && rm -f "$fo_sf"
     fi
     rm -f "${TLS_DIR}/${svc_name}.crt" "${TLS_DIR}/${svc_name}.key"
     rm -f "${CERTBOT_HOOK_DIR}/daggerconnect-${svc_name}.sh" 2>/dev/null || true
@@ -7148,7 +7184,7 @@ manage_service_menu() {
         cfg=$(get_service_config_path "$svc_name" 2>/dev/null || true)
         local cron_h sched_txt="Off"
         cron_h=$(get_service_cron_hours "$svc_name")
-        [ "${cron_h:-0}" -gt 0 ] 2>/dev/null && sched_txt="Every ${cron_h}h (at :00) + cache clear"
+        [ "${cron_h:-0}" -gt 0 ] 2>/dev/null && sched_txt="Every ${cron_h}h (at :00) + route cache flush"
 
         ui_box_top "Service Inspector" "${svc_name}"
         ui_box_line "${C_MUTED}Status    ${NC} ${C_BORDER}:${NC} ${badge}"
@@ -8120,7 +8156,7 @@ PY
     ui_box_kv "PSK" "${PSK}" "$C_OK" 13
     ui_box_kv "Config" "${CONFIG}" "$C_MUTED" 13
     if [ "${AUTO_RESTART_HOURS:-0}" -gt 0 ] 2>/dev/null; then
-        ui_box_kv "Schedule" "Every ${AUTO_RESTART_HOURS}h (at :00) + cache clear" "$C_GOLD" 13
+        ui_box_kv "Schedule" "Every ${AUTO_RESTART_HOURS}h (at :00) + route cache flush" "$C_GOLD" 13
     fi
     ui_box_kv "Logs" "journalctl -u ${SERVICE_NAME} -f" "$C_MUTED" 13
     ui_box_bottom
@@ -9023,14 +9059,15 @@ class FailoverDaemon:
             b["rtt_med_ms"] = med
             b["jitter_ms"] = jit
             b["rtt_ms"] = med
-            sp = await self._micro_speed_mbps(b)
+            healthy_rank = len(rtts) >= min_ok and loss_pct < 50.0
+            sp = await self._micro_speed_mbps(b) if healthy_rank else None
             b["speed_mbps"] = sp
             speed_bonus = min(sp * 0.8, 35.0) if (sp is not None and sp > 0) else 0.0
             score = 100.0 - (loss_pct * 1.5) - (med / 8.0) - (jit / 4.0) + speed_bonus
             if sp == 0.0:
                 score -= 25.0
             b["score"] = round(max(0.0, score), 1)
-            if len(rtts) >= min_ok and loss_pct < 50.0:
+            if healthy_rank:
                 b["last_err"] = ""
                 b["consec_fail"] = 0
                 b["consec_ok"] = max(b["consec_ok"], self.up_after)
@@ -9479,7 +9516,12 @@ SyslogIdentifier=DaggerFailover-${name}
 WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
-    systemctl enable --now "$unit" >/dev/null 2>&1 || error "Failed to start ${unit}."
+    systemctl enable "$unit" >/dev/null 2>&1 || error "Failed to enable ${unit}."
+    if systemctl is-active --quiet "$unit"; then
+        systemctl restart "$unit" >/dev/null 2>&1 || error "Failed to restart ${unit}."
+    else
+        systemctl start "$unit" >/dev/null 2>&1 || error "Failed to start ${unit}."
+    fi
     sleep 1
     if systemctl is-active --quiet "$unit"; then
         ok "Failover active: ${unit} (0.0.0.0:${listen_port} | mode=${mode} | probe=${probe_mode})"
@@ -9571,10 +9613,13 @@ failover_set_mode() {
     local cfg="${CONFIG_DIR}/failover-${name}.json"
     local unit="dagger-failover-${name}.service"
     [ -f "$cfg" ] || error "Failover config not found: ${cfg}"
-    python3 - "$cfg" "$new_mode" <<'PY'
+    python3 - "$cfg" "$new_mode" <<'PY' || error "Failed to update failover config: ${cfg}"
 import json, os, sys
 p, mode = sys.argv[1], sys.argv[2]
-d = json.load(open(p, encoding="utf-8"))
+with open(p, encoding="utf-8") as fh:
+    d = json.load(fh)
+if not isinstance(d, dict):
+    raise ValueError("Invalid failover config JSON")
 d["mode"] = mode
 tmp = p + ".tmp"
 with open(tmp, "w", encoding="utf-8") as f:
@@ -9594,8 +9639,18 @@ failover_remove() {
     local name="$1"
     [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$ ]] || error "Invalid failover name: ${name}"
     local unit="dagger-failover-${name}.service"
+    local cfg="${CONFIG_DIR}/failover-${name}.json"
+    local custom_sf=""
+    if [ ! -f "${SYSTEMD_DIR}/${unit}" ] && [ ! -f "$cfg" ]; then
+        warn "Failover watchdog '${name}' not found."
+        return 0
+    fi
+    if [ -f "$cfg" ]; then
+        custom_sf=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(d.get("state_file","") if isinstance(d,dict) else "")' "$cfg" 2>/dev/null || true)
+    fi
     systemctl disable --now "$unit" >/dev/null 2>&1 || true
-    rm -f "${SYSTEMD_DIR}/${unit}" "${CONFIG_DIR}/failover-${name}.json" "${FAILOVER_STATE_DIR}/${name}.json"
+    rm -f "${SYSTEMD_DIR}/${unit}" "$cfg" "${cfg}.bak" "${FAILOVER_STATE_DIR}/${name}.json"
+    [ -n "$custom_sf" ] && rm -f "$custom_sf"
     systemctl daemon-reload
     ok "Removed failover watchdog: ${name}"
 }
@@ -9734,7 +9789,7 @@ failover_menu() {
 
 show_banner() {
     local dash_ip="" svc_total=0 svc_running=0 svc s_state
-    local svc_pill core_pill paqet_pill wattun_pill gost_pill
+    local svc_pill core_pill paqet_pill wattun_pill gost_pill fo_pill
 
     dash_ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src") {print $(i+1); exit}}' || true)
     [ -z "$dash_ip" ] && dash_ip="local"
@@ -9777,6 +9832,11 @@ show_banner() {
     else
         gost_pill="${C_MUTED}${SYM_OFF}${NC}"
     fi
+    if [ -x "$FAILOVER_SCRIPT" ]; then
+        fo_pill="${C_OK}${SYM_OK}${NC}"
+    else
+        fo_pill="${C_MUTED}${SYM_OFF}${NC}"
+    fi
 
     echo ""
     ui_box_top "DAGGER TUNNEL" "Control Panel ${SYM_SEP} amd64"
@@ -9795,7 +9855,8 @@ show_banner() {
     fi
     ui_box_center "${LOGO_T1}T U N N E L${NC}  ${C_MUTED}${SYM_SEP}${NC}  ${C_ACCENT}Dagger Tunnel${NC}"
     ui_box_sep
-    ui_box_center "${C_MUTED}IPv4:${NC} ${C_WHITE}${dash_ip}${NC}  ${C_MUTED}|${NC}  ${C_MUTED}Tunnels:${NC} ${svc_pill}  ${C_MUTED}|${NC}  ${C_MUTED}Core:${NC} ${core_pill}  ${C_MUTED}|${NC}  ${C_MUTED}Paqet:${NC} ${paqet_pill}  ${C_MUTED}|${NC}  ${C_MUTED}WatTun:${NC} ${wattun_pill}  ${C_MUTED}|${NC}  ${C_MUTED}GOST:${NC} ${gost_pill}"
+    ui_box_center "${C_MUTED}IPv4:${NC} ${C_WHITE}${dash_ip}${NC}  ${C_MUTED}|${NC}  ${C_MUTED}Tunnels:${NC} ${svc_pill}"
+    ui_box_center "${C_MUTED}Core:${NC} ${core_pill}  ${C_MUTED}|${NC}  ${C_MUTED}Paqet:${NC} ${paqet_pill}  ${C_MUTED}|${NC}  ${C_MUTED}WatTun:${NC} ${wattun_pill}  ${C_MUTED}|${NC}  ${C_MUTED}GOST:${NC} ${gost_pill}  ${C_MUTED}|${NC}  ${C_MUTED}FO:${NC} ${fo_pill}"
     ui_box_bottom
 }
 

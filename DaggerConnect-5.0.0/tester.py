@@ -1379,7 +1379,11 @@ class CoreRunner:
                 j = json.loads(chosen)
                 if isinstance(j, dict) and j.get("msg"):
                     lvl = str(j.get("level", "")).upper()
-                    chosen = f"[{lvl}] {j['msg']}" if lvl else str(j["msg"])
+                    msg = str(j["msg"])
+                    err_detail = str(j.get("error") or j.get("err") or "").strip()
+                    if err_detail and err_detail not in msg:
+                        msg = f"{msg}: {err_detail}"
+                    chosen = f"[{lvl}] {msg}" if lvl else msg
             except ValueError:
                 pass
         chosen = re.sub(r"^\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\s+", "", chosen)

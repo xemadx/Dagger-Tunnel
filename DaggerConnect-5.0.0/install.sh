@@ -8479,6 +8479,7 @@ import asyncio
 import json
 import os
 import signal
+import statistics
 import sys
 import time
 import urllib.parse
@@ -8537,6 +8538,10 @@ class FailoverDaemon:
         self.down_after = max(1, int(self.cfg.get("down_after", 2)))
         self.up_after = max(1, int(self.cfg.get("up_after", 2)))
         self.failback_sec = max(0.0, float(self.cfg.get("failback_sec", 15.0)))
+        self.rank_interval = max(30.0, float(self.cfg.get("rank_interval_sec", 3600.0)))
+        self.rank_probes = max(3, min(15, int(self.cfg.get("rank_probes", 5))))
+        self.min_score_delta = max(0.5, float(self.cfg.get("min_score_delta", 5.0)))
+        self.speed_kb = max(0, min(1024, int(self.cfg.get("speed_kb", 0))))
         self.state_path = Path(self.cfg.get("state_file", f"/var/lib/dagger-failover/{self.name}.json"))
         self.tg_token = str(self.cfg.get("telegram_bot_token", "") or "")
         self.tg_chat = str(self.cfg.get("telegram_chat_id", "") or "")
@@ -8553,11 +8558,21 @@ class FailoverDaemon:
                 "consec_fail": 0,
                 "consec_ok": self.up_after,
                 "up_since": time.time(),
+                "speed_addr": str(b.get("speed_addr", "") or ""),
+                "score": None,
+                "rtt_med_ms": None,
+                "jitter_ms": None,
+                "loss_pct": None,
+                "speed_mbps": None,
+                "last_err": "",
             })
         self.active_idx = 0
         self.total_switches = 0
         self.last_switch_at = None
         self.last_switch_reason = "initial"
+        self.last_rank_at = None
+        self.next_rank_at = None
+        self.rank_event = asyncio.Event()
         self.stop_event = asyncio.Event()
 
     def _log(self, msg: str) -> None:
@@ -8576,6 +8591,9 @@ class FailoverDaemon:
                 "total_switches": self.total_switches,
                 "last_switch_at": self.last_switch_at,
                 "last_switch_reason": self.last_switch_reason,
+                "rank_interval_sec": self.rank_interval,
+                "last_rank_at": self.last_rank_at,
+                "next_rank_at": self.next_rank_at,
                 "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "backends": [
                     {
@@ -8587,6 +8605,11 @@ class FailoverDaemon:
                         "consec_fail": b["consec_fail"],
                         "consec_ok": b["consec_ok"],
                         "last_err": b.get("last_err", ""),
+                        "score": b.get("score"),
+                        "rtt_med_ms": b.get("rtt_med_ms"),
+                        "jitter_ms": b.get("jitter_ms"),
+                        "loss_pct": b.get("loss_pct"),
+                        "speed_mbps": b.get("speed_mbps"),
                     }
                     for b in self.backends
                 ],
@@ -8686,11 +8709,190 @@ class FailoverDaemon:
                 b["up"] = False
                 self._log(f"DOWN: {b['label']} (failed {b['consec_fail']}x, err={b['last_err']})")
 
+    async def _single_probe(self, host: str, port: int):
+        t0 = time.monotonic()
+        ok = False
+        rtt = None
+        err = ""
+        writer = None
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port),
+                timeout=self.probe_timeout,
+            )
+            if self.probe_mode == "tcp":
+                rtt = round((time.monotonic() - t0) * 1000.0, 1)
+                ok = True
+            else:
+                if self.probe_payload:
+                    writer.write(self.probe_payload)
+                    await asyncio.wait_for(writer.drain(), timeout=self.probe_timeout)
+                try:
+                    data = await asyncio.wait_for(reader.read(256), timeout=self.probe_timeout)
+                    rtt = round((time.monotonic() - t0) * 1000.0, 1)
+                    if self.probe_mode == "echo":
+                        if data and (not self.probe_expect or self.probe_expect in data):
+                            ok = True
+                        else:
+                            err = "bad echo reply"
+                    else:
+                        ok = True
+                except ConnectionResetError:
+                    if self.probe_mode == "e2e":
+                        rtt = round((time.monotonic() - t0) * 1000.0, 1)
+                        ok = True
+                    else:
+                        err = "reset"
+                except asyncio.TimeoutError:
+                    err = "timeout/blackhole"
+        except asyncio.TimeoutError:
+            err = "connect timeout"
+        except ConnectionRefusedError:
+            err = "refused"
+        except OSError as exc:
+            err = f"os:{exc.errno}"
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+        return ok, rtt, err
+
+    async def _micro_speed_mbps(self, b: dict):
+        s_addr = b.get("speed_addr", "")
+        if not s_addr or self.speed_kb <= 0 or ":" not in s_addr:
+            return None
+        shost, sport_s = s_addr.rsplit(":", 1)
+        target_bytes = self.speed_kb * 1024
+        writer = None
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(shost.strip(), int(sport_s.strip())),
+                timeout=3.0,
+            )
+            t0 = time.monotonic()
+            writer.write(f"DL {target_bytes}\n".encode("ascii"))
+            await asyncio.wait_for(writer.drain(), timeout=3.0)
+            got = 0
+            while got < target_bytes:
+                chunk = await asyncio.wait_for(reader.read(65536), timeout=5.0)
+                if not chunk:
+                    break
+                got += len(chunk)
+            dt = time.monotonic() - t0
+            if got >= min(target_bytes, 65536) and dt > 0:
+                return round((got * 8.0 / 1e6) / dt, 2)
+        except Exception:
+            return 0.0
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+        return None
+
+    async def _rank_one(self, b: dict) -> None:
+        rtts = []
+        last_err = ""
+        for _ in range(self.rank_probes):
+            ok, rtt, err = await self._single_probe(b["host"], b["port"])
+            if ok and rtt is not None:
+                rtts.append(rtt)
+            else:
+                last_err = err or "failed"
+            await asyncio.sleep(0.08)
+        fails = self.rank_probes - len(rtts)
+        loss_pct = round(fails * 100.0 / self.rank_probes, 1)
+        b["loss_pct"] = loss_pct
+        if rtts:
+            med = round(statistics.median(rtts), 1)
+            jit = round(statistics.stdev(rtts), 1) if len(rtts) > 1 else 0.0
+            b["rtt_med_ms"] = med
+            b["jitter_ms"] = jit
+            b["rtt_ms"] = med
+            sp = await self._micro_speed_mbps(b)
+            b["speed_mbps"] = sp
+            speed_bonus = min(sp * 0.8, 35.0) if (sp is not None and sp > 0) else 0.0
+            score = 100.0 - (loss_pct * 1.5) - (med / 8.0) - (jit / 4.0) + speed_bonus
+            if sp == 0.0:
+                score -= 25.0
+            b["score"] = round(max(0.0, score), 1)
+            if not b["up"]:
+                b["up"] = True
+                b["up_since"] = time.time()
+                b["consec_fail"] = 0
+                b["consec_ok"] = self.up_after
+            b["last_err"] = ""
+        else:
+            b["rtt_med_ms"] = None
+            b["jitter_ms"] = None
+            b["speed_mbps"] = None
+            b["score"] = 0.0
+            b["last_err"] = last_err or "all probes failed"
+            if b["up"]:
+                b["up"] = False
+                b["consec_fail"] = self.down_after
+                b["consec_ok"] = 0
+
+    async def rank_all(self, reason: str = "scheduled") -> None:
+        self._log(f"RANK START ({reason}): {len(self.backends)} backends x {self.rank_probes} probes (speed_kb={self.speed_kb})")
+        for b in self.backends:
+            await self._rank_one(b)
+        now = time.time()
+        self.last_rank_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+        self.next_rank_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + self.rank_interval))
+        summary = ", ".join(
+            f"{b['label']}={b['score'] if b['score'] is not None else '-'}({b['rtt_med_ms']}ms/j{b['jitter_ms']}/l{b['loss_pct']}%)"
+            for b in self.backends
+        )
+        self._log(f"RANK DONE: {summary}")
+        if self.mode == "smart":
+            healthy = [b for b in self.backends if b["up"] and (b["score"] or 0.0) > 0.0]
+            if healthy:
+                ranked = sorted(healthy, key=lambda x: (-(x["score"] or 0.0), x["rtt_med_ms"] or 99999.0, x["index"]))
+                best = ranked[0]
+                cur = self.backends[self.active_idx]
+                cur_score = cur["score"] or 0.0
+                if not cur["up"] or cur_score <= 0.0:
+                    self._switch(best["index"], f"smart: active down, winner {best['label']} score={best['score']}")
+                elif best["index"] != cur["index"] and (best["score"] - cur_score) >= self.min_score_delta:
+                    self._switch(best["index"], f"smart: score {best['score']} vs {cur_score} (+{best['score']-cur_score:.1f})")
+        self._write_state()
+
+    async def rank_loop(self) -> None:
+        while not self.stop_event.is_set():
+            wait_s = self.rank_interval
+            self.rank_event.clear()
+            done, pending = await asyncio.wait(
+                [
+                    asyncio.create_task(self.stop_event.wait()),
+                    asyncio.create_task(self.rank_event.wait()),
+                ],
+                timeout=wait_s,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+            if self.stop_event.is_set():
+                break
+            reason = "manual SIGUSR1" if self.rank_event.is_set() else "hourly schedule"
+            await self.rank_all(reason)
+
     def _select_best(self) -> None:
         now = time.time()
         cur = self.backends[self.active_idx]
         healthy = [b for b in self.backends if b["up"]]
         if not healthy:
+            return
+        if self.mode == "smart":
+            if not cur["up"]:
+                ranked = sorted(healthy, key=lambda x: (-(x["score"] or 0.0), x["rtt_ms"] or 99999.0, x["index"]))
+                best = ranked[0]
+                self._switch(best["index"], f"smart failover: {cur['label']} down -> {best['label']} (score={best['score']})")
             return
         if self.mode == "lowest_latency":
             ranked = sorted(healthy, key=lambda x: (x["rtt_ms"] if x["rtt_ms"] is not None else 999999.0, x["index"]))
@@ -8755,8 +8957,12 @@ class FailoverDaemon:
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, self.stop_event.set)
-        await asyncio.gather(*(self._probe_one(b) for b in self.backends))
-        self._select_best()
+        loop.add_signal_handler(signal.SIGUSR1, self.rank_event.set)
+        if self.mode == "smart":
+            await self.rank_all("startup")
+        else:
+            await asyncio.gather(*(self._probe_one(b) for b in self.backends))
+            self._select_best()
         self._write_state()
         server = await asyncio.start_server(
             self.handle_client,
@@ -8770,8 +8976,11 @@ class FailoverDaemon:
             f"backends={[b['label'] for b in self.backends]}"
         )
         probe_task = asyncio.create_task(self.probe_loop())
+        rank_task = asyncio.create_task(self.rank_loop()) if self.mode == "smart" else None
         await self.stop_event.wait()
         probe_task.cancel()
+        if rank_task:
+            rank_task.cancel()
         server.close()
         await server.wait_closed()
         try:
@@ -8793,9 +9002,10 @@ failover_create() {
     local name="$1" listen_port="$2" backends_csv="$3"
     local mode="${4:-ordered}" interval="${5:-5}" down_after="${6:-2}" up_after="${7:-2}" failback_sec="${8:-30}"
     local tg_token="${9:-}" tg_chat="${10:-}" probe_mode="${11:-e2e}" probe_expect="${12:-}" probe_timeout="${13:-2.5}"
+    local rank_interval="${14:-3600}" rank_probes="${15:-5}" speed_kb="${16:-0}"
     [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$ ]] || error "Invalid failover name: ${name}"
     [[ "$listen_port" =~ ^[0-9]{1,5}$ ]] && [ "$listen_port" -ge 1 ] && [ "$listen_port" -le 65535 ] || error "Invalid listen port: ${listen_port}"
-    [ "$mode" = "ordered" ] || [ "$mode" = "lowest_latency" ] || error "Mode must be ordered or lowest_latency."
+    [ "$mode" = "ordered" ] || [ "$mode" = "lowest_latency" ] || [ "$mode" = "smart" ] || error "Mode must be ordered, lowest_latency, or smart."
     [ "$probe_mode" = "e2e" ] || [ "$probe_mode" = "echo" ] || [ "$probe_mode" = "tcp" ] || error "probe_mode must be e2e, echo, or tcp."
     install_failover_script
     mkdir -p "$CONFIG_DIR" "$FAILOVER_STATE_DIR"
@@ -8803,7 +9013,8 @@ failover_create() {
     local unit="dagger-failover-${name}.service"
     FO_NAME="$name" FO_PORT="$listen_port" FO_CSV="$backends_csv" FO_MODE="$mode" \
     FO_INT="$interval" FO_DOWN="$down_after" FO_UP="$up_after" FO_FB="$failback_sec" \
-    FO_TG_TOK="$tg_token" FO_TG_CHAT="$tg_chat" FO_PMODE="$probe_mode" FO_PEXP="$probe_expect" FO_PTMO="$probe_timeout" FO_CFG="$cfg" \
+    FO_TG_TOK="$tg_token" FO_TG_CHAT="$tg_chat" FO_PMODE="$probe_mode" FO_PEXP="$probe_expect" FO_PTMO="$probe_timeout" \
+    FO_RINT="$rank_interval" FO_RPRB="$rank_probes" FO_SPKB="$speed_kb" FO_CFG="$cfg" \
     python3 - <<'PY'
 import json, os, sys
 e = os.environ
@@ -8835,6 +9046,10 @@ doc = {
     "probe_timeout_sec": float(e.get("FO_PTMO", "2.5") or "2.5"),
     "probe_mode": e.get("FO_PMODE", "e2e") or "e2e",
     "probe_expect": e.get("FO_PEXP", ""),
+    "rank_interval_sec": float(e.get("FO_RINT", "3600") or "3600"),
+    "rank_probes": int(e.get("FO_RPRB", "5") or "5"),
+    "min_score_delta": 5.0,
+    "speed_kb": int(e.get("FO_SPKB", "0") or "0"),
     "down_after": int(e["FO_DOWN"]),
     "up_after": int(e["FO_UP"]),
     "failback_sec": float(e["FO_FB"]),
@@ -8905,7 +9120,11 @@ for b in d.get("backends", []):
     mark = "ACTIVE" if b["index"] == d.get("active_index") else ("UP" if b["up"] else "DOWN")
     rtt = f"{b['rtt_ms']}ms" if b.get("rtt_ms") is not None else "-"
     err_s = f" err={b['last_err']}" if b.get("last_err") else ""
-    print(f"    #{b['index']+1} {b['label']:20s} {b['addr']:18s} {mark:6s} rtt={rtt:7s} fail={b['consec_fail']} ok={b['consec_ok']}{err_s}")
+    sc = f" score={b['score']}" if b.get("score") is not None else ""
+    jt = f" jit={b['jitter_ms']}ms" if b.get("jitter_ms") is not None else ""
+    ls = f" loss={b['loss_pct']}%" if b.get("loss_pct") is not None else ""
+    sp = f" spd={b['speed_mbps']}M" if b.get("speed_mbps") is not None else ""
+    print(f"    #{b['index']+1} {b['label']:18s} {b['addr']:16s} {mark:6s} rtt={rtt:7s}{jt}{ls}{sp}{sc}{err_s}")
 PY
         else
             info "No state file yet (${sf})."
@@ -8933,6 +9152,13 @@ failover_cli() {
         create)
             [ "$#" -ge 3 ] || error "Usage: dagger --failover create <name> <listen_port> <label=host:port,...> [ordered|lowest_latency] [interval_s] [down_after] [up_after] [failback_s] [tg_token] [tg_chat] [e2e|echo|tcp] [expect] [timeout_s]"
             failover_create "$@"
+            ;;
+        rank)
+            [ -n "${1:-}" ] || error "Usage: dagger --failover rank <name>"
+            local unit="dagger-failover-${1}.service"
+            systemctl is-active --quiet "$unit" || error "${unit} is not active."
+            systemctl kill -s SIGUSR1 "$unit"
+            ok "Triggered immediate quality re-rank on ${1}."
             ;;
         remove|rm|del)
             [ -n "${1:-}" ] || error "Usage: dagger --failover remove <name>"
@@ -8964,7 +9190,7 @@ failover_menu() {
             info "Enter backends in priority order, comma-separated."
             info "Example: gre2073=127.0.0.1:2073,icmp2053=127.0.0.1:2053"
             ask_required fb "Backends"
-            ask fm "Mode (ordered / lowest_latency)" "ordered"
+            ask fm "Mode (smart / ordered / lowest_latency)" "smart"
             ask fpm "Probe mode (e2e=anti-DPI / echo / tcp)" "e2e"
             ask fi "Probe interval seconds" "5"
             ask fd "Fail count before switch (down_after)" "2"
@@ -9112,7 +9338,7 @@ Commands:
   --backup                Create backup archive in /root/dagger-backups/
   --restore [archive]     Restore backup archive and reload systemd
   --mss-clamp [on|off|status]  Manage TCPMSS clamp-to-pmtu iptables rules
-  --failover [status|create|remove|setup]  Manage automatic failover watchdog
+  --failover [status|rank|create|remove|setup]  Manage smart auto-rank & failover
   -v, --version           Show panel & bundled component versions
   -h, --help              Show this help message
 EOF

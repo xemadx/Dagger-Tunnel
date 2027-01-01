@@ -8466,6 +8466,479 @@ linktest_menu() {
     esac
 }
 
+
+FAILOVER_SCRIPT="/usr/local/bin/dagger-failover.py"
+FAILOVER_STATE_DIR="/var/lib/dagger-failover"
+
+install_failover_script() {
+    mkdir -p "$FAILOVER_STATE_DIR" || error "Cannot create ${FAILOVER_STATE_DIR}."
+    cat > "${FAILOVER_SCRIPT}.new" <<'FAILOVER_PY'
+#!/usr/bin/env python3
+"""Dagger Tunnel — lightweight ordered/lowest-latency TCP failover proxy & watchdog."""
+import asyncio
+import json
+import os
+import signal
+import sys
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+
+def send_telegram(token: str, chat_id: str, text: str) -> None:
+    if not token or not chat_id:
+        return
+    try:
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        data = urllib.parse.urlencode({"chat_id": chat_id, "text": text}).encode("utf-8")
+        req = urllib.request.Request(url, data=data, method="POST")
+        with urllib.request.urlopen(req, timeout=8):
+            pass
+    except Exception:
+        pass
+
+
+async def pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    try:
+        while True:
+            chunk = await reader.read(65536)
+            if not chunk:
+                break
+            writer.write(chunk)
+            await writer.drain()
+    except Exception:
+        pass
+    finally:
+        try:
+            writer.close()
+            await writer.wait_closed()
+        except Exception:
+            pass
+
+
+class FailoverDaemon:
+    def __init__(self, cfg_path: str):
+        self.cfg_path = Path(cfg_path)
+        self.cfg = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        self.name = str(self.cfg["name"])
+        self.listen_host = str(self.cfg.get("listen_host", "0.0.0.0"))
+        self.listen_port = int(self.cfg["listen_port"])
+        self.mode = str(self.cfg.get("mode", "ordered"))
+        self.interval = max(1.0, float(self.cfg.get("interval_sec", 3.0)))
+        self.probe_timeout = max(0.5, float(self.cfg.get("probe_timeout_sec", 2.0)))
+        self.down_after = max(1, int(self.cfg.get("down_after", 2)))
+        self.up_after = max(1, int(self.cfg.get("up_after", 2)))
+        self.failback_sec = max(0.0, float(self.cfg.get("failback_sec", 15.0)))
+        self.state_path = Path(self.cfg.get("state_file", f"/var/lib/dagger-failover/{self.name}.json"))
+        self.tg_token = str(self.cfg.get("telegram_bot_token", "") or "")
+        self.tg_chat = str(self.cfg.get("telegram_chat_id", "") or "")
+
+        self.backends = []
+        for idx, b in enumerate(self.cfg["backends"]):
+            self.backends.append({
+                "index": idx,
+                "label": str(b.get("label") or f"{b['host']}:{b['port']}"),
+                "host": str(b["host"]),
+                "port": int(b["port"]),
+                "up": True,
+                "rtt_ms": None,
+                "consec_fail": 0,
+                "consec_ok": self.up_after,
+                "up_since": time.time(),
+            })
+        self.active_idx = 0
+        self.total_switches = 0
+        self.last_switch_at = None
+        self.last_switch_reason = "initial"
+        self.stop_event = asyncio.Event()
+
+    def _log(self, msg: str) -> None:
+        print(f"[failover:{self.name}] {msg}", flush=True)
+
+    def _write_state(self) -> None:
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            doc = {
+                "name": self.name,
+                "listen": f"{self.listen_host}:{self.listen_port}",
+                "mode": self.mode,
+                "active_index": self.active_idx,
+                "active_label": self.backends[self.active_idx]["label"],
+                "total_switches": self.total_switches,
+                "last_switch_at": self.last_switch_at,
+                "last_switch_reason": self.last_switch_reason,
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "backends": [
+                    {
+                        "index": b["index"],
+                        "label": b["label"],
+                        "addr": f"{b['host']}:{b['port']}",
+                        "up": b["up"],
+                        "rtt_ms": b["rtt_ms"],
+                        "consec_fail": b["consec_fail"],
+                        "consec_ok": b["consec_ok"],
+                    }
+                    for b in self.backends
+                ],
+            }
+            tmp = self.state_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            tmp.replace(self.state_path)
+        except Exception:
+            pass
+
+    def _switch(self, new_idx: int, reason: str) -> None:
+        if new_idx == self.active_idx:
+            return
+        old = self.backends[self.active_idx]
+        new = self.backends[new_idx]
+        self.active_idx = new_idx
+        self.total_switches += 1
+        self.last_switch_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        self.last_switch_reason = reason
+        msg = f"SWITCH #{self.total_switches}: {old['label']} -> {new['label']} ({reason})"
+        self._log(msg)
+        self._write_state()
+        if self.tg_token and self.tg_chat:
+            loop = asyncio.get_running_loop()
+            loop.run_in_executor(None, send_telegram, self.tg_token, self.tg_chat, f"[Dagger Failover:{self.name}] {msg}")
+
+    async def _probe_one(self, b: dict) -> None:
+        t0 = time.monotonic()
+        ok = False
+        rtt = None
+        writer = None
+        try:
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection(b["host"], b["port"]),
+                timeout=self.probe_timeout,
+            )
+            rtt = round((time.monotonic() - t0) * 1000.0, 1)
+            ok = True
+        except Exception:
+            ok = False
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+
+        now = time.time()
+        if ok:
+            b["rtt_ms"] = rtt
+            b["consec_fail"] = 0
+            b["consec_ok"] += 1
+            if not b["up"] and b["consec_ok"] >= self.up_after:
+                b["up"] = True
+                b["up_since"] = now
+                self._log(f"UP: {b['label']} ({rtt}ms)")
+        else:
+            b["rtt_ms"] = None
+            b["consec_ok"] = 0
+            b["consec_fail"] += 1
+            if b["up"] and b["consec_fail"] >= self.down_after:
+                b["up"] = False
+                self._log(f"DOWN: {b['label']} (failed {b['consec_fail']}x)")
+
+    def _select_best(self) -> None:
+        now = time.time()
+        cur = self.backends[self.active_idx]
+        healthy = [b for b in self.backends if b["up"]]
+        if not healthy:
+            return
+        if self.mode == "lowest_latency":
+            ranked = sorted(healthy, key=lambda x: (x["rtt_ms"] if x["rtt_ms"] is not None else 999999.0, x["index"]))
+            best = ranked[0]
+            if not cur["up"]:
+                self._switch(best["index"], f"primary down, lowest latency {best['rtt_ms']}ms")
+            elif best["index"] != cur["index"]:
+                cur_rtt = cur["rtt_ms"] if cur["rtt_ms"] is not None else 999999.0
+                if best["rtt_ms"] is not None and best["rtt_ms"] + 25.0 < cur_rtt:
+                    self._switch(best["index"], f"lower latency {best['rtt_ms']}ms vs {cur_rtt}ms")
+            return
+        # ordered failover mode
+        top = healthy[0]
+        if not cur["up"]:
+            self._switch(top["index"], f"{cur['label']} down")
+        elif top["index"] < cur["index"] and (now - top["up_since"]) >= self.failback_sec:
+            self._switch(top["index"], f"failback after {int(self.failback_sec)}s healthy")
+
+    async def probe_loop(self) -> None:
+        while not self.stop_event.is_set():
+            await asyncio.gather(*(self._probe_one(b) for b in self.backends))
+            self._select_best()
+            self._write_state()
+            try:
+                await asyncio.wait_for(self.stop_event.wait(), timeout=self.interval)
+            except asyncio.TimeoutError:
+                pass
+
+    def _ordered_candidates(self) -> list:
+        primary = [self.backends[self.active_idx]]
+        others = [b for b in self.backends if b["index"] != self.active_idx and b["up"]]
+        rest = [b for b in self.backends if b["index"] != self.active_idx and not b["up"]]
+        return primary + others + rest
+
+    async def handle_client(self, c_reader: asyncio.StreamReader, c_writer: asyncio.StreamWriter) -> None:
+        u_reader = u_writer = None
+        for b in self._ordered_candidates():
+            try:
+                u_reader, u_writer = await asyncio.wait_for(
+                    asyncio.open_connection(b["host"], b["port"]),
+                    timeout=3.0,
+                )
+                if b["index"] != self.active_idx and self.mode == "ordered" and not self.backends[self.active_idx]["up"]:
+                    self._switch(b["index"], "in-flight fallback")
+                break
+            except Exception:
+                b["consec_fail"] += 1
+                if b["up"] and b["consec_fail"] >= self.down_after:
+                    b["up"] = False
+                    self._log(f"DOWN (connect): {b['label']}")
+                    self._select_best()
+        if u_reader is None or u_writer is None:
+            try:
+                c_writer.close()
+                await c_writer.wait_closed()
+            except Exception:
+                pass
+            return
+        await asyncio.gather(pipe(c_reader, u_writer), pipe(u_reader, c_writer))
+
+    async def run(self) -> None:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, self.stop_event.set)
+        await asyncio.gather(*(self._probe_one(b) for b in self.backends))
+        self._select_best()
+        self._write_state()
+        server = await asyncio.start_server(
+            self.handle_client,
+            self.listen_host,
+            self.listen_port,
+            reuse_address=True,
+            backlog=1024,
+        )
+        self._log(
+            f"listening {self.listen_host}:{self.listen_port} | mode={self.mode} | "
+            f"backends={[b['label'] for b in self.backends]}"
+        )
+        probe_task = asyncio.create_task(self.probe_loop())
+        await self.stop_event.wait()
+        probe_task.cancel()
+        server.close()
+        await server.wait_closed()
+        try:
+            await probe_task
+        except asyncio.CancelledError:
+            pass
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        print(f"Usage: {sys.argv[0]} /etc/DaggerConnect/failover-<name>.json", file=sys.stderr)
+        sys.exit(2)
+    asyncio.run(FailoverDaemon(sys.argv[1]).run())
+FAILOVER_PY
+    chmod 755 "${FAILOVER_SCRIPT}.new" && mv -f "${FAILOVER_SCRIPT}.new" "$FAILOVER_SCRIPT" || error "Cannot install ${FAILOVER_SCRIPT}."
+}
+
+failover_create() {
+    local name="$1" listen_port="$2" backends_csv="$3"
+    local mode="${4:-ordered}" interval="${5:-3}" down_after="${6:-2}" up_after="${7:-2}" failback_sec="${8:-15}"
+    local tg_token="${9:-}" tg_chat="${10:-}"
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$ ]] || error "Invalid failover name: ${name}"
+    [[ "$listen_port" =~ ^[0-9]{1,5}$ ]] && [ "$listen_port" -ge 1 ] && [ "$listen_port" -le 65535 ] || error "Invalid listen port: ${listen_port}"
+    [ "$mode" = "ordered" ] || [ "$mode" = "lowest_latency" ] || error "Mode must be ordered or lowest_latency."
+    install_failover_script
+    mkdir -p "$CONFIG_DIR" "$FAILOVER_STATE_DIR"
+    local cfg="${CONFIG_DIR}/failover-${name}.json"
+    local unit="dagger-failover-${name}.service"
+    FO_NAME="$name" FO_PORT="$listen_port" FO_CSV="$backends_csv" FO_MODE="$mode" \
+    FO_INT="$interval" FO_DOWN="$down_after" FO_UP="$up_after" FO_FB="$failback_sec" \
+    FO_TG_TOK="$tg_token" FO_TG_CHAT="$tg_chat" FO_CFG="$cfg" \
+    python3 - <<'PY'
+import json, os, sys
+e = os.environ
+backends = []
+for raw in e["FO_CSV"].split(","):
+    s = raw.strip()
+    if not s:
+        continue
+    if "=" in s:
+        label, addr = s.split("=", 1)
+    else:
+        label, addr = "", s
+    if ":" in addr:
+        host, port_s = addr.rsplit(":", 1)
+    else:
+        host, port_s = "127.0.0.1", addr
+    host = host.strip() or "127.0.0.1"
+    port = int(port_s.strip())
+    assert 1 <= port <= 65535, f"bad port {port}"
+    label = label.strip() or f"{host}:{port}"
+    backends.append({"label": label, "host": host, "port": port})
+assert len(backends) >= 2, "Need at least 2 backends for failover"
+doc = {
+    "name": e["FO_NAME"],
+    "listen_host": "0.0.0.0",
+    "listen_port": int(e["FO_PORT"]),
+    "mode": e["FO_MODE"],
+    "interval_sec": float(e["FO_INT"]),
+    "probe_timeout_sec": 2.0,
+    "down_after": int(e["FO_DOWN"]),
+    "up_after": int(e["FO_UP"]),
+    "failback_sec": float(e["FO_FB"]),
+    "state_file": f"/var/lib/dagger-failover/{e['FO_NAME']}.json",
+    "telegram_bot_token": e.get("FO_TG_TOK", ""),
+    "telegram_chat_id": e.get("FO_TG_CHAT", ""),
+    "backends": backends,
+}
+with open(e["FO_CFG"], "w", encoding="utf-8") as f:
+    json.dump(doc, f, indent=2)
+    f.write("\n")
+os.chmod(e["FO_CFG"], 0o600)
+PY
+    cat > "${SYSTEMD_DIR}/${unit}" << EOF
+[Unit]
+Description=Dagger Tunnel Failover Watchdog (${name})
+Documentation=https://github.com/xemadx/DaggerConnect-5.0.0
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 ${FAILOVER_SCRIPT} ${cfg}
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+LimitNOFILE=1048576
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=DaggerFailover-${name}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now "$unit" >/dev/null 2>&1 || error "Failed to start ${unit}."
+    sleep 1
+    if systemctl is-active --quiet "$unit"; then
+        ok "Failover active: ${unit} (0.0.0.0:${listen_port} | mode=${mode})"
+    else
+        warn "Failover unit ${unit} is not active yet. Logs:"
+        journalctl -u "$unit" -n 15 --no-pager
+    fi
+}
+
+failover_status() {
+    local filter="${1:-}" found=0 f name unit st
+    for f in "${CONFIG_DIR}"/failover-*.json; do
+        [ -f "$f" ] || continue
+        name=$(basename "$f" .json)
+        name="${name#failover-}"
+        [ -n "$filter" ] && [ "$name" != "$filter" ] && continue
+        found=1
+        unit="dagger-failover-${name}.service"
+        st=$(systemctl is-active "$unit" 2>/dev/null || echo "inactive")
+        local sf="${FAILOVER_STATE_DIR}/${name}.json"
+        ui_box_top "Failover: ${name}" "$st"
+        if [ -f "$sf" ]; then
+            python3 - "$sf" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+print(f"  Listen   : {d.get('listen')}  |  Mode: {d.get('mode')}")
+print(f"  Active   : #{d.get('active_index',0)+1} {d.get('active_label')}  |  Switches: {d.get('total_switches',0)}")
+if d.get("last_switch_at"):
+    print(f"  Last Sw  : {d.get('last_switch_at')} ({d.get('last_switch_reason')})")
+for b in d.get("backends", []):
+    mark = "ACTIVE" if b["index"] == d.get("active_index") else ("UP" if b["up"] else "DOWN")
+    rtt = f"{b['rtt_ms']}ms" if b.get("rtt_ms") is not None else "-"
+    print(f"    #{b['index']+1} {b['label']:20s} {b['addr']:18s} {mark:6s} rtt={rtt} fail={b['consec_fail']} ok={b['consec_ok']}")
+PY
+        else
+            info "No state file yet (${sf})."
+        fi
+        ui_box_bottom
+    done
+    [ "$found" -eq 1 ] || info "No failover watchdogs configured."
+}
+
+failover_remove() {
+    local name="$1"
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$ ]] || error "Invalid failover name: ${name}"
+    local unit="dagger-failover-${name}.service"
+    systemctl disable --now "$unit" >/dev/null 2>&1 || true
+    rm -f "${SYSTEMD_DIR}/${unit}" "${CONFIG_DIR}/failover-${name}.json" "${FAILOVER_STATE_DIR}/${name}.json"
+    systemctl daemon-reload
+    ok "Removed failover watchdog: ${name}"
+}
+
+failover_cli() {
+    local action="${1:-status}"
+    shift || true
+    case "$action" in
+        list|status) failover_status "${1:-}" ;;
+        create)
+            [ "$#" -ge 3 ] || error "Usage: dagger --failover create <name> <listen_port> <label=host:port,...> [ordered|lowest_latency] [interval_s] [down_after] [up_after] [failback_s] [tg_token] [tg_chat]"
+            failover_create "$@"
+            ;;
+        remove|rm|del)
+            [ -n "${1:-}" ] || error "Usage: dagger --failover remove <name>"
+            failover_remove "$1"
+            ;;
+        setup) failover_menu ;;
+        *) error "Unknown failover action: ${action} (use status|list|create|remove|setup)" ;;
+    esac
+}
+
+failover_menu() {
+    hr "Automatic Failover Watchdog"
+    failover_status
+    echo ""
+    ui_box_top "Failover Menu" "1-3 or 0"
+    ui_box_line "  ${C_GOLD}1)${NC} ${C_WHITE}Create Failover${NC}  ${C_MUTED}(Primary -> Backup ports)${NC}"
+    ui_box_line "  ${C_GOLD}2)${NC} ${C_WHITE}Refresh Status${NC}"
+    ui_box_line "  ${C_GOLD}3)${NC} ${C_WHITE}Remove Failover${NC}"
+    ui_box_line "  ${C_MUTED}0) Back${NC}"
+    ui_box_bottom
+    echo ""
+    local fc
+    ask fc "Choice" "1"
+    case "$fc" in
+        1)
+            local fn fp fb fm fi fd fu ff ftt ftc
+            ask fn "Failover name (e.g. main)" "main"
+            ask_free_port fp "Public failover listen port (users connect here)" 2090 1 65535 normal
+            info "Enter backends in priority order, comma-separated."
+            info "Example: gre2073=127.0.0.1:2073,icmp2053=127.0.0.1:2053"
+            ask_required fb "Backends"
+            ask fm "Mode (ordered / lowest_latency)" "ordered"
+            ask fi "Probe interval seconds" "3"
+            ask fd "Fail count before switch (down_after)" "2"
+            ask fu "Pass count before UP (up_after)" "2"
+            ask ff "Failback cooldown seconds" "15"
+            ask ftt "Optional Telegram bot token (blank = off)" ""
+            ftc=""
+            [ -n "$ftt" ] && ask ftc "Telegram chat ID" ""
+            failover_create "$fn" "$fp" "$fb" "$fm" "$fi" "$fd" "$fu" "$ff" "$ftt" "$ftc"
+            ;;
+        2) failover_status ;;
+        3)
+            local rn
+            ask_required rn "Failover name to remove"
+            failover_remove "$rn"
+            ;;
+        0) return 0 ;;
+        *) warn "Invalid choice." ;;
+    esac
+}
+
 show_banner() {
     local dash_ip="" svc_total=0 svc_running=0 svc s_state
     local svc_pill core_pill paqet_pill wattun_pill gost_pill
@@ -8544,9 +9017,9 @@ ui_menu_row() {
 show_menu() {
     {
         echo ""
-        ui_box_top "Dagger Tunnel" "Select 0-16"
+        ui_box_top "Dagger Tunnel" "Select 0-17"
         ui_menu_row "${C_ACCENT}${SYM_DIA} DEPLOY${NC}"                                             "${C_GOLD}${SYM_STAR} DIAGNOSE & TUNE${NC}"
-        ui_menu_row "  ${C_GOLD}[ 1]${NC} ${C_WHITE}Install Server${NC}  ${C_MUTED}(Entry)${NC}"       "  ${C_GOLD}[11]${NC} ${C_WHITE}Tunnel Tester${NC}   ${C_ACCENT}(30 protos)${NC}"
+        ui_menu_row "  ${C_GOLD}[ 1]${NC} ${C_WHITE}Install Server${NC}  ${C_MUTED}(Entry)${NC}"       "  ${C_GOLD}[11]${NC} ${C_WHITE}Tunnel Tester${NC}   ${C_ACCENT}(36 protos)${NC}"
         ui_menu_row "  ${C_GOLD}[ 2]${NC} ${C_WHITE}Install Client${NC}  ${C_MUTED}(Exit)${NC}"        "  ${C_GOLD}[13]${NC} ${C_WHITE}Optimize Server${NC} ${C_OK}(BBR/FQ)${NC}"
         ui_menu_row "${C_ACCENT}${SYM_DIA} MANAGE${NC}"                                             "  ${C_GOLD}[14]${NC} ${C_WHITE}Health Check${NC}    ${C_OK}(DPI/Sys)${NC}"
         ui_menu_row "  ${C_GOLD}[ 3]${NC} ${C_WHITE}Service Status${NC}  ${C_MUTED}(Panel)${NC}"       "  ${C_GOLD}[15]${NC} ${C_WHITE}Backup/Restore${NC}"
@@ -8555,11 +9028,12 @@ show_menu() {
         ui_menu_row "${C_ACCENT}${SYM_DIA} LOGS${NC}"                                               "  ${C_GOLD}[ 8]${NC} ${C_WHITE}Remove Service${NC}"
         ui_menu_row "  ${C_GOLD}[ 6]${NC} ${C_WHITE}Recent Logs${NC}     ${C_MUTED}(Last 80)${NC}"      "  ${C_GOLD}[ 9]${NC} ${C_WHITE}Core Version${NC}"
         ui_menu_row "  ${C_GOLD}[ 7]${NC} ${C_WHITE}Live Logs${NC}       ${C_MUTED}(Follow)${NC}"       "  ${C_GOLD}[10]${NC} ${C_WHITE}Reinstall Core${NC}"
-        ui_menu_row "  ${C_ERR}[ 0]${NC} ${C_MUTED}Exit Panel${NC}"                                      "  ${C_GOLD}[12]${NC} ${C_WHITE}Update Panel & Core${NC}"
+        ui_menu_row "  ${C_GOLD}[17]${NC} ${C_WHITE}Auto Failover${NC}   ${C_OK}(Watchdog)${NC}"       "  ${C_GOLD}[12]${NC} ${C_WHITE}Update Panel & Core${NC}"
+        ui_menu_row "  ${C_ERR}[ 0]${NC} ${C_MUTED}Exit Panel${NC}"                                      ""
         ui_box_bottom
         echo ""
     }
-    ask CHOICE "Select option [0-16]" ""
+    ask CHOICE "Select option [0-17]" ""
 }
 
 run_action() {
@@ -8584,20 +9058,21 @@ case "${1:-}" in
 Usage: sudo bash $0 [command]
 
 Commands:
-  (none)                  Open interactive Dagger Tunnel panel (0-16)
+  (none)                  Open interactive Dagger Tunnel panel (0-17)
   --pair <dc-pair://...>  Auto-configure & start Exit (Client) from pair link
   --optimize              Apply kernel BBR/FQ/buffer/limits optimizations
   --health                Run read-only system, checksum & DPI health check
   --backup                Create backup archive in /root/dagger-backups/
   --restore [archive]     Restore backup archive and reload systemd
   --mss-clamp [on|off|status]  Manage TCPMSS clamp-to-pmtu iptables rules
+  --failover [status|create|remove|setup]  Manage automatic failover watchdog
   -v, --version           Show panel & bundled component versions
   -h, --help              Show this help message
 EOF
         exit 0
         ;;
     -v|--version)
-        echo "Dagger Tunnel (Core ${TRANSPORT_MIN_VERSION}, WatTunnel ${WATTUN_VERSION})"
+        echo "Dagger Tunnel (Core ${TRANSPORT_MIN_VERSION}, WatTunnel ${WATTUN_VERSION}, GOST ${GOST_VERSION})"
         exit 0
         ;;
 esac
@@ -8605,14 +9080,14 @@ esac
 [ "$EUID" -ne 0 ] && { show_branding; echo -e "${RED}[ERR ]${NC}  Run as root: sudo bash install.sh"; exit 1; }
 
 case "${1:-}" in
-    ""|--pair|--optimize|--health|--backup|--restore|--mss-clamp) ;;
+    ""|--pair|--optimize|--health|--backup|--restore|--mss-clamp|--failover) ;;
     *)
         show_branding
         error "Unknown option: ${1}. Run with --help for usage."
         ;;
 esac
 
-if [ "${1:-}" != "--health" ] && [ "${1:-}" != "--mss-clamp" ]; then
+if [ "${1:-}" != "--health" ] && [ "${1:-}" != "--mss-clamp" ] && [ "${1:-}" != "--failover" ]; then
     ensure_runtime_dependencies
 fi
 
@@ -8647,6 +9122,12 @@ if [ "${1:-}" = "--mss-clamp" ]; then
     mss_clamp_apply "${2:-status}"
     exit $?
 fi
+if [ "${1:-}" = "--failover" ]; then
+    shift
+    show_branding
+    failover_cli "$@"
+    exit $?
+fi
 
 while true; do
     clear 2>/dev/null || true
@@ -8671,6 +9152,7 @@ while true; do
         14) run_action health_check ;;
         15) run_action backup_menu ;;
         16) run_action mss_clamp_menu ;;
+        17) run_action failover_menu ;;
         0) echo ""; ok "Goodbye from Dagger Tunnel."; echo ""; exit 0 ;;
         *) warn "Invalid choice: ${CHOICE}" ;;
     esac

@@ -118,6 +118,10 @@ LAUNCHER="/usr/local/bin/DaggerLauncher"
 PAQET_BIN="/usr/local/bin/quantom-paqet-x"
 OFFLINE_PAQET_SHA256="edb5d928443b3d47e5c7c86ae394dbac117826e7ddb7c27355fbd2cdd9ee1791"
 PAQET_RAW_URL="${DAGGER_REPO_BASE:-https://raw.githubusercontent.com/xemadx/DaggerConnect-5.0.0/main/DaggerConnect-5.0.0}/quantom-paqet-x"
+WATTUN_BIN="/usr/local/bin/wattun"
+WATTUN_VERSION="v5.0.2"
+WATTUN_SHA256="2e3c812283c05b68e87c0805647cbcf4cd7f655876680d2e5b930354edd34089"
+WATTUN_DOWNLOAD_URL="${DAGGER_WATTUN_URL:-https://github.com/JohnWatsoon/WatTunnel/releases/download/v5.0.2/wattun-linux-amd64}"
 SETUP_SCRIPT_URL="${DAGGER_SETUP_URL:-https://raw.githubusercontent.com/xemadx/DaggerConnect-5.0.0/main/setup.sh}"
 TRANSPORT_MIN_VERSION="v5.0.0"
 LAUNCHER_LATEST_URL="https://github.com/itsFLoKi/daggerConnect/releases/latest/download/DaggerLauncher"
@@ -161,6 +165,26 @@ PAQET_MODE="fast"
 PAQET_BLOCK="aes-128-gcm"
 PAQET_MTU="1350"
 PAQET_CONN="6"
+WATTUN_CARRIER="ipip"
+WATTUN_FEC="auto"
+WATTUN_PEER_IP=""
+WATTUN_SNI=""
+WATTUN_ALLOW_PORTS=""
+WATTUN_REVERSE="false"
+WATTUN_BOND_MODE="balanced"
+WATTUN_MTU=""
+WATTUN_BATCH="on"
+WATTUN_PING_EVERY=""
+WATTUN_METRICS=""
+WATTUN_TCP_MIMIC=""
+WATTUN_HDR_MASK=""
+WATTUN_FAKE_MODE=""
+WATTUN_UDP_HOP=""
+WATTUN_UDP_DNS=""
+WATTUN_SESSIONS=""
+WATTUN_CONNS=""
+WATTUN_STATE_DIR=""
+WATTUN_LIMITS=""
 
 _UI_W=76
 _UI_SPACES=""
@@ -1020,6 +1044,7 @@ ask_transport() {
     ui_box_line "  ${C_GOLD} 6)${NC} ${C_WHITE}quantum${NC}        ${C_MUTED}Multi-carrier raw${NC}    ${C_GOLD} 7)${NC} ${C_WHITE}quantum+${NC} ${C_MUTED}UDP+knock${NC}"
     ui_box_line "  ${C_GOLD}12)${NC} ${C_WHITE}quantum-gaming${NC} ${C_MUTED}Low-latency gaming${NC}   ${C_GOLD}13)${NC} ${C_WHITE}nova${NC}    ${C_MUTED}Fast stream${NC}"
     ui_box_line "  ${C_GOLD}14)${NC} ${C_WHITE}quantom-paqet-x${NC} ${C_MUTED}Raw KCP/Pcap packet tunnel${NC}"
+    ui_box_line "  ${C_GOLD}15)${NC} ${C_WHITE}wattun${NC}          ${C_MUTED}WatTunnel v5.0.2 (IPIP/GRE/SIT/ICMP+FEC)${NC}"
     ui_box_sep
     ui_box_line "${C_OK}Layer-3 & IPv6${NC}"
     ui_box_line "  ${C_GOLD} 8)${NC} ${C_WHITE}tun${NC}            ${C_MUTED}L3 TUN (IPX/DCPI)${NC}    ${C_GOLD}11)${NC} ${C_WHITE}dc6${NC}     ${C_MUTED}IPv6 tunnel${NC}"
@@ -1048,7 +1073,11 @@ ask_transport() {
                 TRANSPORT="quantom-paqet-x"
                 info "quantom-paqet-x uses raw TCP/KCP packets (auto-detects interface, local IP, gateway MAC, and applies iptables rules)."
                 break ;;
-            *) warn "Please enter 1-14 or transport name." ;;
+            15|wattun|wattunnel|wat)
+                TRANSPORT="wattun"
+                info "WatTunnel (${WATTUN_VERSION}): encrypted L3/ICMP/SRTP/TCP tunnel with adaptive FEC and delay-based pacing."
+                break ;;
+            *) warn "Please enter 1-15 or transport name." ;;
         esac
     done
     case "$TRANSPORT" in
@@ -1065,6 +1094,11 @@ select_transport_release() {
         fi
         VERSION="${VERSION:-latest}"
         info "quantom-paqet-x (${VERSION}): raw-packet KCP tunnel; use matching key/mode/cipher/MTU on BOTH peers."
+        return 0
+    fi
+    if [ "$TRANSPORT" = "wattun" ]; then
+        VERSION="$WATTUN_VERSION"
+        info "WatTunnel (${VERSION}): match carrier, FEC, and key on BOTH peers."
         return 0
     fi
     local min="$TRANSPORT_MIN_VERSION"
@@ -1186,6 +1220,12 @@ show_firewall_note() {
             echo -e "  ${YELLOW}Firewall: TCP $(lane_tcp_port "${TUN_L4_PORT:-443}") (lane; the raw wire needs no port).${NC}" ;;
         quantom-paqet-x)
             echo -e "  ${YELLOW}Firewall: TCP ${port} (raw/mangle iptables NOTRACK & RST-DROP rules applied automatically by systemd).${NC}" ;;
+        wattun)
+            if wattun_carrier_needs_port "${WATTUN_CARRIER:-ipip}"; then
+                echo -e "  ${YELLOW}Firewall: allow port ${port} for WatTunnel carrier (${WATTUN_CARRIER}).${NC}"
+            else
+                echo -e "  ${DIM}Firewall: raw IP carrier (${WATTUN_CARRIER}) needs no TCP/UDP tunnel port.${NC}"
+            fi ;;
     esac
 }
 
@@ -1604,6 +1644,72 @@ ensure_paqet_binary() {
     ok "quantom-paqet-x ready: ${PAQET_BIN}"
 }
 
+wattun_carrier_needs_port() {
+    case "${1:-ipip}" in
+        icmp|gre|ipip|sit|6to4|xfrm-ipsec|etherip|l2tpv3) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+wattun_default_port() {
+    case "${1:-ipip}" in
+        srtp-direct) echo "5004" ;;
+        dnscrypt-udp) echo "53" ;;
+        ntp-direct) echo "123" ;;
+        vxlan) echo "4789" ;;
+        geneve) echo "6081" ;;
+        tcp|tls|wss|h2|grpc|ptcp) echo "443" ;;
+        *) echo "4443" ;;
+    esac
+}
+
+wattun_supports_reverse() {
+    case "${1:-ipip}" in
+        icmp|udp|tcp|tls|ws|wss|h2|h2c|grpc) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+ensure_wattun_binary() {
+    local src="$BUNDLE_DIR/wattun" tmp actual
+    if [ ! -f "$src" ]; then
+        if [ -x "$WATTUN_BIN" ]; then
+            actual=$(sha256sum "$WATTUN_BIN" 2>/dev/null | awk '{print tolower($1)}')
+            if [ "$actual" = "$WATTUN_SHA256" ]; then
+                ok "WatTunnel ready: ${WATTUN_BIN} (${WATTUN_VERSION})"
+                return 0
+            fi
+        fi
+        info "Fetching WatTunnel ${WATTUN_VERSION} binary from JohnWatsoon/WatTunnel..."
+        tmp=$(mktemp "${BUNDLE_DIR}/.wattun.XXXXXX" 2>/dev/null || mktemp "/tmp/.wattun.XXXXXX") || error "Cannot create temp file."
+        if command -v curl >/dev/null 2>&1; then
+            curl --fail --silent --show-error --location --retry 3 --retry-delay 2 --connect-timeout 15 -o "$tmp" "$WATTUN_DOWNLOAD_URL" || { rm -f "$tmp"; error "Failed to download WatTunnel ${WATTUN_VERSION}."; }
+        elif command -v wget >/dev/null 2>&1; then
+            wget -q -O "$tmp" "$WATTUN_DOWNLOAD_URL" || { rm -f "$tmp"; error "Failed to download WatTunnel ${WATTUN_VERSION}."; }
+        else
+            rm -f "$tmp"
+            error "curl or wget is required to download WatTunnel."
+        fi
+        actual=$(sha256sum "$tmp" | awk '{print tolower($1)}')
+        if [ "$actual" != "$WATTUN_SHA256" ]; then
+            rm -f "$tmp"
+            error "WatTunnel checksum mismatch (got ${actual})."
+        fi
+        chmod 755 "$tmp"
+        mv -f "$tmp" "$src" || error "Cannot save WatTunnel into ${BUNDLE_DIR}."
+    fi
+    actual=$(sha256sum "$src" | awk '{print tolower($1)}')
+    [ "$actual" = "$WATTUN_SHA256" ] || error "WatTunnel checksum mismatch in ${src}."
+    mkdir -p "$(dirname "$WATTUN_BIN")" || error "Cannot create $(dirname "$WATTUN_BIN")."
+    if [ ! -x "$WATTUN_BIN" ] || ! cmp -s "$src" "$WATTUN_BIN"; then
+        if [ -e "$WATTUN_BIN" ]; then
+            cp -p "$WATTUN_BIN" "${WATTUN_BIN}.backup-$(date -u +%Y%m%dT%H%M%S)-$$" 2>/dev/null || true
+        fi
+        install -m 755 "$src" "${WATTUN_BIN}.new" && mv -f "${WATTUN_BIN}.new" "$WATTUN_BIN" || error "Cannot install ${WATTUN_BIN}."
+    fi
+    ok "WatTunnel ready: ${WATTUN_BIN} (${WATTUN_VERSION})"
+}
+
 update_launcher() {
     hr "Install bundled offline core"
     echo ""
@@ -1615,6 +1721,9 @@ update_launcher() {
     ok "DaggerLauncher updated : ${LAUNCHER}"
     if [ -f "$BUNDLE_DIR/quantom-paqet-x" ] || [ -x "$PAQET_BIN" ]; then
         ensure_paqet_binary
+    fi
+    if [ -f "$BUNDLE_DIR/wattun" ] || [ -x "$WATTUN_BIN" ]; then
+        ensure_wattun_binary
     fi
 
     mapfile -t SERVICES < <(list_services)
@@ -1683,6 +1792,9 @@ update_panel() {
 
     if [ -f "$BUNDLE_DIR/quantom-paqet-x" ] && { [ ! -x "$PAQET_BIN" ] || ! cmp -s "$BUNDLE_DIR/quantom-paqet-x" "$PAQET_BIN"; }; then
         install -m 755 "$BUNDLE_DIR/quantom-paqet-x" "${PAQET_BIN}.new" && mv -f "${PAQET_BIN}.new" "$PAQET_BIN" && ok "quantom-paqet-x synced: ${PAQET_BIN}"
+    fi
+    if [ -f "$BUNDLE_DIR/wattun" ] && { [ ! -x "$WATTUN_BIN" ] || ! cmp -s "$BUNDLE_DIR/wattun" "$WATTUN_BIN"; }; then
+        install -m 755 "$BUNDLE_DIR/wattun" "${WATTUN_BIN}.new" && mv -f "${WATTUN_BIN}.new" "$WATTUN_BIN" && ok "WatTunnel synced: ${WATTUN_BIN}"
     fi
     if [ -f "$BUNDLE_DIR/DaggerConnect" ] && [ -f "$LAUNCHER" ]; then
         download_latest_launcher >/dev/null 2>&1 || true
@@ -1791,6 +1903,11 @@ switch_channel() {
     ui_box_kv "Build Channel" "offline (pinned v5.0.0)" "$C_WHITE" 16
     ui_box_kv "DaggerLauncher" "$lstatus" "$C_OK" 16
     ui_box_kv "quantom-paqet-x" "$pqv" "$C_ACCENT" 16
+    local wtv="not installed"
+    if [ -x "$WATTUN_BIN" ]; then
+        wtv="${WATTUN_VERSION} (${WATTUN_BIN})"
+    fi
+    ui_box_kv "wattun" "$wtv" "$C_OK" 16
     ui_box_kv "Bundle Dir" "$BUNDLE_DIR" "$C_MUTED" 16
     ui_box_sep
     ui_box_line "${C_MUTED}Use the same reviewed bundle on BOTH peers for full compatibility.${NC}"
@@ -2413,6 +2530,351 @@ lines = [
 ]
 with open(e["PQ_CFG"], "w", encoding="utf-8") as out:
     out.write("\n".join(lines) + "\n")
+PY
+}
+
+ask_wattun_settings() {
+    local side="${1:-server}"
+    echo ""
+    ui_box_top "WatTunnel Carrier" "1-10 or name"
+    ui_box_line "${C_OK}Layer-3 Raw IP (no tunnel port, fastest on filtered routes)${NC}"
+    ui_box_line "  ${C_GOLD} 1)${NC} ${C_WHITE}ipip${NC}        ${C_MUTED}IP proto 4  (recommended)${NC}   ${C_GOLD} 2)${NC} ${C_WHITE}gre${NC}         ${C_MUTED}IP proto 47${NC}"
+    ui_box_line "  ${C_GOLD} 3)${NC} ${C_WHITE}sit${NC}         ${C_MUTED}IP proto 41 (6in4 shape)${NC}    ${C_GOLD} 4)${NC} ${C_WHITE}xfrm-ipsec${NC}  ${C_MUTED}IP proto 50${NC}"
+    ui_box_line "  ${C_GOLD} 5)${NC} ${C_WHITE}icmp${NC}        ${C_MUTED}ICMP echo (ping-only nets)${NC}"
+    ui_box_sep
+    ui_box_line "${C_ACCENT}Shaped UDP & TCP / TLS (requires tunnel port)${NC}"
+    ui_box_line "  ${C_GOLD} 6)${NC} ${C_WHITE}srtp-direct${NC} ${C_MUTED}UDP-shaped (5004)${NC}           ${C_GOLD} 7)${NC} ${C_WHITE}tcp${NC}         ${C_MUTED}TLS-mimic TCP${NC}"
+    ui_box_line "  ${C_GOLD} 8)${NC} ${C_WHITE}wss${NC}         ${C_MUTED}WebSocket + TLS${NC}             ${C_GOLD} 9)${NC} ${C_WHITE}tls${NC}         ${C_MUTED}TLS stream${NC}"
+    ui_box_line "  ${C_GOLD}10)${NC} ${C_WHITE}custom${NC}      ${C_MUTED}Any WatTunnel carrier or bond (e.g. icmp+ipip)${NC}"
+    ui_box_bottom
+    echo ""
+    local wc_choice
+    while true; do
+        ask wc_choice "Carrier" "1"
+        case "$wc_choice" in
+            1|ipip)            WATTUN_CARRIER="ipip"; break ;;
+            2|gre)             WATTUN_CARRIER="gre"; break ;;
+            3|sit)             WATTUN_CARRIER="sit"; break ;;
+            4|xfrm-ipsec|xfrm) WATTUN_CARRIER="xfrm-ipsec"; break ;;
+            5|icmp)            WATTUN_CARRIER="icmp"; break ;;
+            6|srtp-direct|srtp) WATTUN_CARRIER="srtp-direct"; break ;;
+            7|tcp|tcp-mimic)   WATTUN_CARRIER="tcp"; break ;;
+            8|wss)             WATTUN_CARRIER="wss"; break ;;
+            9|tls)             WATTUN_CARRIER="tls"; break ;;
+            10|custom)
+                ask_required WATTUN_CARRIER "Carrier name (e.g. ws, grpc, h2, icmp+ipip)"
+                [[ "$WATTUN_CARRIER" =~ ^[a-z0-9:+-]+$ ]] && break
+                warn "Invalid carrier name."
+                ;;
+            *) warn "Please enter 1-10 or a carrier name." ;;
+        esac
+    done
+
+    echo ""
+    local wf_choice
+    ui_box_top "WatTunnel FEC (Forward Error Correction)" "1-2"
+    ui_box_line "  ${C_GOLD}1)${NC} ${C_WHITE}auto${NC}  ${C_MUTED}Adaptive XOR-FEC for small packets (recommended)${NC}"
+    ui_box_line "  ${C_GOLD}2)${NC} ${C_WHITE}off${NC}   ${C_MUTED}Disabled (lowest overhead on clean links)${NC}"
+    ui_box_bottom
+    echo ""
+    while true; do
+        ask wf_choice "FEC mode" "1"
+        case "$wf_choice" in
+            1|auto) WATTUN_FEC="auto"; break ;;
+            2|off)  WATTUN_FEC="off"; break ;;
+            *) warn "Enter 1 (auto) or 2 (off)." ;;
+        esac
+    done
+
+    # Reset optional advanced fields on each interactive selection
+    WATTUN_REVERSE="false"
+    WATTUN_BOND_MODE="balanced"
+    WATTUN_MTU=""
+    WATTUN_BATCH="on"
+    WATTUN_PING_EVERY=""
+    WATTUN_METRICS=""
+    WATTUN_TCP_MIMIC=""
+    WATTUN_HDR_MASK=""
+    WATTUN_SNI=""
+    WATTUN_FAKE_MODE=""
+    WATTUN_UDP_HOP=""
+    WATTUN_UDP_DNS=""
+    WATTUN_SESSIONS=""
+    WATTUN_CONNS=""
+    WATTUN_STATE_DIR=""
+    WATTUN_LIMITS=""
+
+    if [[ "$WATTUN_CARRIER" == *"+"* ]]; then
+        echo ""
+        local bm_choice
+        ui_box_top "WatTunnel Bond Mode" "1-4"
+        ui_box_line "  ${C_GOLD}1)${NC} ${C_WHITE}balanced${NC}       ${C_MUTED}Spread across alive legs${NC}"
+        ui_box_line "  ${C_GOLD}2)${NC} ${C_WHITE}active-backup${NC}  ${C_MUTED}Primary + instant failover${NC}"
+        ui_box_line "  ${C_GOLD}3)${NC} ${C_WHITE}replicate${NC}      ${C_MUTED}Duplicate packets on all legs${NC}"
+        ui_box_line "  ${C_GOLD}4)${NC} ${C_WHITE}adaptive${NC}       ${C_MUTED}Auto-switch to best-scoring leg${NC}"
+        ui_box_bottom
+        echo ""
+        while true; do
+            ask bm_choice "Bond mode" "1"
+            case "$bm_choice" in
+                1|balanced)      WATTUN_BOND_MODE="balanced"; break ;;
+                2|active-backup) WATTUN_BOND_MODE="active-backup"; break ;;
+                3|replicate)     WATTUN_BOND_MODE="replicate"; break ;;
+                4|adaptive)      WATTUN_BOND_MODE="adaptive"; break ;;
+                *) warn "Enter 1-4." ;;
+            esac
+        done
+    fi
+
+    if wattun_supports_reverse "$WATTUN_CARRIER"; then
+        local rev_ch
+        ask rev_ch "Enable Reverse mode (exit dials entry)? (y/n)" "n"
+        case "$rev_ch" in
+            y|Y|yes) WATTUN_REVERSE="true" ;;
+        esac
+    fi
+
+    if [ "$side" = "server" ]; then
+        case "$WATTUN_CARRIER" in
+            tcp|tls|wss|h2|grpc)
+                ask WATTUN_SNI "Optional fake-sni / SNI (blank = off)" ""
+                ;;
+        esac
+    fi
+
+    local adv_ch
+    ask adv_ch "Configure advanced WatTunnel options (MTU, metrics, fake-mode, limits)? (y/n)" "n"
+    if [ "$adv_ch" = "y" ] || [ "$adv_ch" = "Y" ]; then
+        ask WATTUN_MTU "MTU (blank = auto; 256-1400 raw, up to 16384 pool)" ""
+        ask WATTUN_BATCH "Batching recvmmsg/sendmmsg (on/off)" "on"
+        [ "$WATTUN_BATCH" = "off" ] || WATTUN_BATCH="on"
+        ask WATTUN_PING_EVERY "Keepalive ping-every seconds (0-60, blank = 2)" ""
+        ask WATTUN_METRICS "Loopback metrics addr (e.g. 127.0.0.1:19750, blank = off)" ""
+        ask WATTUN_HDR_MASK "Header mask hdr-mask (true/false, blank = default true)" ""
+        if [ "$WATTUN_CARRIER" = "tcp" ]; then
+            ask WATTUN_TCP_MIMIC "TCP mimic TLS ClientHello (true/false, blank = default true)" ""
+        fi
+        case "$WATTUN_CARRIER" in
+            tcp|tls|wss|h2|grpc)
+                [ -n "$WATTUN_SNI" ] || ask WATTUN_SNI "fake-sni (blank = off)" ""
+                [ -n "$WATTUN_SNI" ] && ask WATTUN_FAKE_MODE "fake-mode (seq/sum/rst/ttl/ff/paws/hlen0/synrst/fakeip/all, blank = default)" ""
+                ;;
+        esac
+        if [ "$WATTUN_CARRIER" = "udp" ]; then
+            ask WATTUN_UDP_HOP "udp-hop packet interval (2-1000, blank = off)" ""
+            ask WATTUN_UDP_DNS "udp-dns DNS framing (true/false, blank = off)" ""
+        fi
+        ask WATTUN_SESSIONS "sessions (1-16, blank = auto)" ""
+        ask WATTUN_CONNS "conns per pool (1-64, blank = auto)" ""
+        ask WATTUN_STATE_DIR "state-dir for quotas/totals (e.g. /run/wattun, blank = default)" ""
+        ask WATTUN_LIMITS "Per-port limits CSV (e.g. 443 rate=50 quota=100GB period=month; blank = none)" ""
+    fi
+}
+
+_wattun_client_ports_yaml() {
+    local p parsed ptype pbind ptarget
+    for p in "$@"; do
+        parsed=$(parse_port_entry "$p") || return 1
+        IFS='|' read -r ptype pbind ptarget <<< "$parsed"
+        case "$ptype" in
+            tcp)
+                if [ "$pbind" = "$ptarget" ]; then
+                    printf '  - %s
+' "$pbind"
+                else
+                    printf '  - %s:%s
+' "$pbind" "$ptarget"
+                fi
+                ;;
+            udp)
+                if [ "$pbind" = "$ptarget" ]; then
+                    printf '  - %s/udp
+' "$pbind"
+                else
+                    printf '  - %s:%s/udp
+' "$pbind" "$ptarget"
+                fi
+                ;;
+            both)
+                if [ "$pbind" = "$ptarget" ]; then
+                    printf '  - %s/tcp
+' "$pbind"
+                    printf '  - %s/udp
+' "$pbind"
+                else
+                    printf '  - %s:%s/tcp
+' "$pbind" "$ptarget"
+                    printf '  - %s:%s/udp
+' "$pbind" "$ptarget"
+                fi
+                ;;
+        esac
+    done
+}
+
+_wattun_server_allow_yaml() {
+    local -A seen=()
+    local p parsed ptype pbind ptarget item
+    for p in "$@"; do
+        parsed=$(parse_port_entry "$p") || return 1
+        IFS='|' read -r ptype pbind ptarget <<< "$parsed"
+        case "$ptype" in
+            tcp)
+                item="$ptarget"
+                [ -z "${seen[$item]+x}" ] && { seen[$item]=1; printf '  - %s
+' "$item"; }
+                ;;
+            udp)
+                item="${ptarget}/udp"
+                [ -z "${seen[$item]+x}" ] && { seen[$item]=1; printf '  - %s
+' "$item"; }
+                ;;
+            both)
+                item="${ptarget}/tcp"
+                [ -z "${seen[$item]+x}" ] && { seen[$item]=1; printf '  - %s
+' "$item"; }
+                item="${ptarget}/udp"
+                [ -z "${seen[$item]+x}" ] && { seen[$item]=1; printf '  - %s
+' "$item"; }
+                ;;
+        esac
+    done
+}
+
+# DaggerConnect Server (Entry/Iran) -> WatTunnel mode: client
+write_server_config_wattun() {
+    local peer_ip="$1" port="$2" psk="$3" carrier="$4" fec="$5" sni="$6"
+    shift 6
+    local peer_val="$peer_ip"
+    if wattun_carrier_needs_port "$carrier"; then
+        peer_val="${peer_ip}:${port}"
+    fi
+    WT_PID="$PAIR_PROFILE_ID" WT_PEER="$peer_val" WT_PORT="$port" WT_PSK="$psk" WT_CARRIER="$carrier" WT_FEC="$fec" WT_SNI="$sni" \
+    WT_REVERSE="${WATTUN_REVERSE:-false}" WT_BOND_MODE="${WATTUN_BOND_MODE:-balanced}" \
+    WT_MTU="${WATTUN_MTU:-}" WT_BATCH="${WATTUN_BATCH:-on}" WT_PING_EVERY="${WATTUN_PING_EVERY:-}" \
+    WT_METRICS="${WATTUN_METRICS:-}" WT_TCP_MIMIC="${WATTUN_TCP_MIMIC:-}" WT_HDR_MASK="${WATTUN_HDR_MASK:-}" \
+    WT_FAKE_MODE="${WATTUN_FAKE_MODE:-}" WT_UDP_HOP="${WATTUN_UDP_HOP:-}" WT_UDP_DNS="${WATTUN_UDP_DNS:-}" \
+    WT_SESSIONS="${WATTUN_SESSIONS:-}" WT_CONNS="${WATTUN_CONNS:-}" WT_STATE_DIR="${WATTUN_STATE_DIR:-}" \
+    WT_LIMITS="${WATTUN_LIMITS:-}" WT_NEEDS_PORT="$(wattun_carrier_needs_port "$carrier" && echo 1 || echo 0)" \
+    WT_PORTS_YAML="$(_wattun_client_ports_yaml "$@")" \
+    python3 - "$CONFIG" <<'PY'
+import json, os, sys
+e = os.environ
+rev = e.get("WT_REVERSE") == "true"
+lines = [
+    f'# DaggerConnect wattun | profile_id: {e["WT_PID"]}',
+    "mode: client",
+    f'carrier: {e["WT_CARRIER"]}',
+]
+if rev:
+    lines.append("reverse: true")
+    if e["WT_NEEDS_PORT"] == "1":
+        lines.append(f'listen: ":{e["WT_PORT"]}"')
+else:
+    lines.append(f'peer: {json.dumps(e["WT_PEER"])}')
+lines += [
+    f'key: {json.dumps(e["WT_PSK"])}',
+    f'fec: {e["WT_FEC"]}',
+    "bind: 0.0.0.0",
+]
+if "+" in e["WT_CARRIER"] and e.get("WT_BOND_MODE"):
+    lines.append(f'bond-mode: {e["WT_BOND_MODE"]}')
+if e.get("WT_BATCH") in ("on", "off"):
+    lines.append(f'batch: {e["WT_BATCH"]}')
+for env_k, yaml_k in (
+    ("WT_MTU", "mtu"),
+    ("WT_PING_EVERY", "ping-every"),
+    ("WT_METRICS", "metrics"),
+    ("WT_HDR_MASK", "hdr-mask"),
+    ("WT_TCP_MIMIC", "tcp-mimic"),
+    ("WT_UDP_HOP", "udp-hop"),
+    ("WT_UDP_DNS", "udp-dns"),
+    ("WT_SESSIONS", "sessions"),
+    ("WT_CONNS", "conns"),
+    ("WT_STATE_DIR", "state-dir"),
+):
+    val = e.get(env_k, "").strip()
+    if val:
+        lines.append(f'{yaml_k}: {val}')
+if e.get("WT_SNI"):
+    lines.append(f'fake-sni: {json.dumps(e["WT_SNI"])}')
+if e.get("WT_FAKE_MODE"):
+    lines.append(f'fake-mode: {e["WT_FAKE_MODE"]}')
+ports_yaml = e.get("WT_PORTS_YAML", "").rstrip()
+if ports_yaml:
+    lines.append("ports:")
+    lines.append(ports_yaml)
+limits_raw = e.get("WT_LIMITS", "").strip()
+if limits_raw:
+    lines.append("limits:")
+    for item in limits_raw.split(","):
+        item = item.strip()
+        if item:
+            lines.append(f"  - {item}")
+open(sys.argv[1], "w", encoding="utf-8").write("\n".join(lines) + "\n")
+PY
+}
+
+# DaggerConnect Client (Exit/Kharej) -> WatTunnel mode: server
+write_client_config_wattun() {
+    local port="$1" psk="$2" carrier="$3" fec="$4" allow_csv="${5:-}" rev_peer="${6:-}"
+    local ports_yaml=""
+    if [ -n "$allow_csv" ]; then
+        local -a _wt_arr=()
+        IFS=',' read -r -a _wt_arr <<< "$allow_csv"
+        ports_yaml=$(_wattun_server_allow_yaml "${_wt_arr[@]}" 2>/dev/null || true)
+    fi
+    WT_PID="$PAIR_PROFILE_ID" WT_PORT="$port" WT_PSK="$psk" WT_CARRIER="$carrier" WT_FEC="$fec" \
+    WT_REVERSE="${WATTUN_REVERSE:-false}" WT_REV_PEER="$rev_peer" WT_BOND_MODE="${WATTUN_BOND_MODE:-balanced}" \
+    WT_MTU="${WATTUN_MTU:-}" WT_BATCH="${WATTUN_BATCH:-on}" WT_PING_EVERY="${WATTUN_PING_EVERY:-}" \
+    WT_METRICS="${WATTUN_METRICS:-}" WT_TCP_MIMIC="${WATTUN_TCP_MIMIC:-}" WT_HDR_MASK="${WATTUN_HDR_MASK:-}" \
+    WT_UDP_DNS="${WATTUN_UDP_DNS:-}" WT_SESSIONS="${WATTUN_SESSIONS:-}" WT_CONNS="${WATTUN_CONNS:-}" \
+    WT_STATE_DIR="${WATTUN_STATE_DIR:-}" WT_NEEDS_PORT="$(wattun_carrier_needs_port "$carrier" && echo 1 || echo 0)" \
+    WT_PORTS_YAML="$ports_yaml" \
+    python3 - "$CONFIG" <<'PY'
+import json, os, sys
+e = os.environ
+rev = e.get("WT_REVERSE") == "true"
+lines = [
+    f'# DaggerConnect wattun | profile_id: {e["WT_PID"]}',
+    "mode: server",
+    f'carrier: {e["WT_CARRIER"]}',
+]
+if rev:
+    lines.append("reverse: true")
+    rp = e.get("WT_REV_PEER", "").strip()
+    if rp:
+        peer_val = f'{rp}:{e["WT_PORT"]}' if e["WT_NEEDS_PORT"] == "1" else rp
+        lines.append(f'peer: {json.dumps(peer_val)}')
+elif e["WT_NEEDS_PORT"] == "1":
+    lines.append(f'listen: ":{e["WT_PORT"]}"')
+lines += [
+    f'key: {json.dumps(e["WT_PSK"])}',
+    f'fec: {e["WT_FEC"]}',
+]
+if "+" in e["WT_CARRIER"] and e.get("WT_BOND_MODE"):
+    lines.append(f'bond-mode: {e["WT_BOND_MODE"]}')
+if e.get("WT_BATCH") in ("on", "off"):
+    lines.append(f'batch: {e["WT_BATCH"]}')
+for env_k, yaml_k in (
+    ("WT_MTU", "mtu"),
+    ("WT_PING_EVERY", "ping-every"),
+    ("WT_METRICS", "metrics"),
+    ("WT_HDR_MASK", "hdr-mask"),
+    ("WT_TCP_MIMIC", "tcp-mimic"),
+    ("WT_UDP_DNS", "udp-dns"),
+    ("WT_SESSIONS", "sessions"),
+    ("WT_CONNS", "conns"),
+    ("WT_STATE_DIR", "state-dir"),
+):
+    val = e.get(env_k, "").strip()
+    if val:
+        lines.append(f'{yaml_k}: {val}')
+ports_yaml = e.get("WT_PORTS_YAML", "").rstrip()
+if ports_yaml:
+    lines.append("ports:")
+    lines.append(ports_yaml)
+open(sys.argv[1], "w", encoding="utf-8").write("\n".join(lines) + "\n")
 PY
 }
 
@@ -3729,7 +4191,22 @@ config_write_end() {
 
 install_service() {
     if [ "$CONFIG_FMT" = "yaml" ]; then
-        if ! python3 - "$CONFIG" <<'PY' >/dev/null 2>&1
+        if [ "$TRANSPORT" = "wattun" ]; then
+            if ! python3 - "$CONFIG" <<'PY' >/dev/null 2>&1
+import sys
+txt = open(sys.argv[1], encoding="utf-8").read()
+assert txt.strip() and "\t" not in txt
+assert "mode:" in txt and "carrier:" in txt and ("key:" in txt or "key-file:" in txt)
+PY
+            then
+                if [ -f "${CONFIG}.prev" ]; then
+                    mv -f "${CONFIG}.prev" "$CONFIG"
+                else
+                    rm -f "$CONFIG"
+                fi
+                error "Invalid WatTunnel YAML configuration; service and config unchanged."
+            fi
+        elif ! python3 - "$CONFIG" <<'PY' >/dev/null 2>&1
 import os, sys
 p = sys.argv[1]
 txt = open(p, encoding="utf-8").read()
@@ -3820,6 +4297,35 @@ LimitNOFILE=1048576
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=DaggerConnect-paqet-x
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl daemon-reload
+        systemctl enable "$SERVICE_NAME" > /dev/null 2>&1
+        ok "Service installed: ${SERVICE_NAME}"
+        return 0
+    fi
+    if [ "$TRANSPORT" = "wattun" ]; then
+        cat > "$SERVICE_FILE" << EOF
+[Unit]
+Description=DaggerConnect v5.0.0 (${SERVICE_NAME}) - WatTunnel (${WATTUN_CARRIER})
+Documentation=https://github.com/JohnWatsoon/WatTunnel https://github.com/xemadx/DaggerConnect-5.0.0
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=${WATTUN_BIN} -config ${CONFIG}
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+KillSignal=SIGTERM
+LimitNOFILE=1048576
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=DaggerConnect-wattun
 
 [Install]
 WantedBy=multi-user.target
@@ -4013,12 +4519,27 @@ install_server() {
         ensure_paqet_binary
         CONFIG_FMT="yaml"
         CONFIG="${CONFIG_DIR}/${SERVICE_NAME}.yaml"
+    elif [ "$TRANSPORT" = "wattun" ]; then
+        ensure_wattun_binary
+        CONFIG_FMT="yaml"
+        CONFIG="${CONFIG_DIR}/${SERVICE_NAME}.yaml"
     fi
     select_transport_release server || return 1
     echo ""
 
     if [ "$TRANSPORT" = "tun" ]; then
         PORT="8443"
+    elif [ "$TRANSPORT" = "wattun" ]; then
+        ask_wattun_settings server
+        if wattun_carrier_needs_port "$WATTUN_CARRIER"; then
+            local _wt_def
+            _wt_def=$(wattun_default_port "$WATTUN_CARRIER")
+            ask_num_range PORT "Remote Exit tunnel port for ${WATTUN_CARRIER}" "$_wt_def" 1 65535
+        else
+            PORT="0"
+            info "Raw IP carrier (${WATTUN_CARRIER}) uses no tunnel port."
+        fi
+        echo ""
     elif [ "$TRANSPORT" = "xhttp" ] || [ "$TRANSPORT" = "xhttps" ]; then
         :
     elif [ "$TRANSPORT" = "quantom-paqet-x" ]; then
@@ -4045,6 +4566,14 @@ install_server() {
     echo ""
 
     case "$TRANSPORT" in
+        wattun)
+            while true; do
+                ask_required WATTUN_PEER_IP "Remote Exit IPv4 (Foreign server running WatTunnel)"
+                validate_ip "$WATTUN_PEER_IP" && break
+                warn "Enter a valid IPv4 address."
+            done
+            echo ""
+            ;;
         quantom-paqet-x)
             while true; do
                 ask_required PAQET_PEER_IP "Remote Client IPv4 (Foreign server running quantom-paqet-x listener)"
@@ -4204,6 +4733,10 @@ install_server() {
                      "$XHTTP_CDN" "$XHTTP_CDN_HOST" "$XHTTP_CDN_PORT" "$XHTTP_CDN_IPS" "$XHTTP_INSECURE" \
                      "$XHTTP_CDN_POOL" "$XHTTP_PEER_IP" "${PORTS[@]}" ;;
         tun)     write_server_config_tun     "$PORT" "$PSK" "$TUN_LOCAL_IP" "$TUN_PEER_IP" "$TUN_LOCAL_ADDR" "$TUN_REMOTE_ADDR" "$TUN_ENCAP" "$TUN_PROFILE" "$TUN_IFACE" "$TUN_SPOOF_SRC" "$TUN_SPOOF_DST" "$TUN_DCPI" "$TUN_NAME" "$TUN_HEARTBEAT_SEC" "$TUN_IDLE_TIMEOUT_SEC" "${PORTS[@]}" ;;
+        wattun)
+            WATTUN_ALLOW_PORTS=$(IFS=','; echo "${PORTS[*]}")
+            write_server_config_wattun "$WATTUN_PEER_IP" "$PORT" "$PSK" "$WATTUN_CARRIER" "$WATTUN_FEC" "$WATTUN_SNI" "${PORTS[@]}"
+            ;;
         quantom-paqet-x) write_server_config_quantom_paqet_x "$PAQET_PEER_IP" "$PORT" "$PSK" "$PAQET_IFACE" "$PAQET_LOCAL_IP" "$PAQET_ROUTER_MAC" "$PAQET_MODE" "$PAQET_BLOCK" "$PAQET_MTU" "$PAQET_CONN" "${PORTS[@]}" ;;
     esac
     config_write_end
@@ -4273,6 +4806,22 @@ install_server() {
         info "TUN       : ${TUN_NAME} (${TUN_ENCAP}/${TUN_PROFILE}) ${TUN_LOCAL_ADDR} <-> ${TUN_REMOTE_ADDR}"
         info "Wire IP   : ${TUN_LOCAL_IP} -> ${TUN_PEER_IP}"
     fi
+    if [ "$TRANSPORT" = "wattun" ]; then
+        info "Exit Peer : ${WATTUN_PEER_IP}$(wattun_carrier_needs_port "$WATTUN_CARRIER" && echo ":${PORT}" || echo " (raw ${WATTUN_CARRIER})")"
+        info "Carrier   : ${WATTUN_CARRIER} | FEC: ${WATTUN_FEC}${WATTUN_SNI:+ | SNI: ${WATTUN_SNI}}"
+        local _wt_log="" _wt_i
+        for _wt_i in 1 2 3 4 5; do
+            _wt_log=$(journalctl -u "$SERVICE_NAME" -n 30 --no-pager 2>/dev/null || true)
+            if printf '%s' "$_wt_log" | grep -qE 'scepter: channel up|srtt=[1-9]'; then
+                ok "Verified live WatTunnel packet exchange (${SERVICE_NAME})."
+                break
+            elif printf '%s' "$_wt_log" | grep -q 'no reply from the server'; then
+                warn "No reply from Exit server yet — carrier/DPI/key/firewall may be blocking replies!"
+                break
+            fi
+            sleep 1
+        done
+    fi
     if [ "$TRANSPORT" = "quantom-paqet-x" ]; then
         info "Peer      : ${PAQET_PEER_IP}:${PORT}"
         info "Interface : ${PAQET_IFACE} (${PAQET_LOCAL_IP}) | GW MAC: ${PAQET_ROUTER_MAC}"
@@ -4298,16 +4847,33 @@ install_client() {
         ensure_paqet_binary
         CONFIG_FMT="yaml"
         CONFIG="${CONFIG_DIR}/${SERVICE_NAME}.yaml"
+    elif [ "$TRANSPORT" = "wattun" ]; then
+        ensure_wattun_binary
+        CONFIG_FMT="yaml"
+        CONFIG="${CONFIG_DIR}/${SERVICE_NAME}.yaml"
     fi
     select_transport_release client || return 1
     echo ""
 
-    if [ "$TRANSPORT" != "tun" ] && [ "$TRANSPORT" != "xhttp" ] && [ "$TRANSPORT" != "xhttps" ] && [ "$TRANSPORT" != "quantom-paqet-x" ]; then
+    if [ "$TRANSPORT" != "tun" ] && [ "$TRANSPORT" != "xhttp" ] && [ "$TRANSPORT" != "xhttps" ] && [ "$TRANSPORT" != "quantom-paqet-x" ] && [ "$TRANSPORT" != "wattun" ]; then
         ask_connection_pool
     fi
 
     if [ "$TRANSPORT" = "tun" ]; then
         SERVER_PORT="8443"
+    elif [ "$TRANSPORT" = "wattun" ]; then
+        ask_wattun_settings client
+        if wattun_carrier_needs_port "$WATTUN_CARRIER"; then
+            local _wt_cdef
+            _wt_cdef=$(wattun_default_port "$WATTUN_CARRIER")
+            ask_free_port PORT "Listen port for ${WATTUN_CARRIER} (must match Entry)" "$_wt_cdef" 1 65535 normal
+            SERVER_PORT="$PORT"
+        else
+            PORT="0"; SERVER_PORT="0"
+            info "Raw IP carrier (${WATTUN_CARRIER}) listens directly on IP protocol (no TCP/UDP port)."
+        fi
+        ask WATTUN_ALLOW_PORTS "Allowed target ports CSV (e.g. 2053,443; blank = allow any)" ""
+        echo ""
     elif [ "$TRANSPORT" = "xhttp" ] || [ "$TRANSPORT" = "xhttps" ]; then
         :
     elif [ "$TRANSPORT" = "quantom-paqet-x" ]; then
@@ -4334,6 +4900,9 @@ install_client() {
     echo ""
 
     case "$TRANSPORT" in
+        wattun)
+            SERVER_IP="0.0.0.0"
+            ;;
         quantom-paqet-x)
             ask_paqet_network client
             SERVER_IP="${PAQET_LOCAL_IP}"
@@ -4504,6 +5073,7 @@ install_client() {
                      "$XHTTP_INSECURE" "$XHTTP_CDN" "$XHTTP_CDN_HOST" "$XHTTP_CDN_PORT" "$XHTTP_CDN_IPS" \
                      "$XHTTP_ORIGIN_PORT" "$CERT_FILE" "$KEY_FILE" "$XHTTP_PUBLIC_IP" ;;
         tun)     write_client_config_tun     "$SERVER_PORT" "$PSK" "$TUN_LOCAL_IP" "$TUN_PEER_IP" "$TUN_LOCAL_ADDR" "$TUN_REMOTE_ADDR" "$TUN_ENCAP" "$TUN_PROFILE" "$TUN_IFACE" "$TUN_SPOOF_SRC" "$TUN_SPOOF_DST" "$TUN_DCPI" "$TUN_NAME" "$TUN_HEARTBEAT_SEC" "$TUN_IDLE_TIMEOUT_SEC" ;;
+        wattun) write_client_config_wattun "$SERVER_PORT" "$PSK" "$WATTUN_CARRIER" "$WATTUN_FEC" "$WATTUN_ALLOW_PORTS" ;;
         quantom-paqet-x) write_client_config_quantom_paqet_x "$SERVER_PORT" "$PSK" "$PAQET_IFACE" "$PAQET_LOCAL_IP" "$PAQET_ROUTER_MAC" "$PAQET_MODE" "$PAQET_BLOCK" "$PAQET_MTU" ;;
     esac
     config_write_end
@@ -4521,6 +5091,14 @@ install_client() {
     ui_box_kv "Transport" "${TRANSPORT}${QM_PROFILE:+ (${QM_PROFILE})}" "$C_ACCENT2" 13
     if [ "$TRANSPORT" = "tun" ]; then
         ui_box_kv "Server" "${TUN_PEER_IP} (tun — no listen port)" "$C_ACCENT" 13
+    elif [ "$TRANSPORT" = "wattun" ]; then
+        ui_box_kv "Carrier" "${WATTUN_CARRIER} | FEC: ${WATTUN_FEC}" "$C_ACCENT" 13
+        if wattun_carrier_needs_port "$WATTUN_CARRIER"; then
+            ui_box_kv "Listener" "0.0.0.0:${SERVER_PORT}" "$C_GOLD" 13
+        else
+            ui_box_kv "Listener" "raw IP (${WATTUN_CARRIER})" "$C_GOLD" 13
+        fi
+        ui_box_kv "Allowlist" "${WATTUN_ALLOW_PORTS:-any port}" "$C_WHITE" 13
     elif [ "$TRANSPORT" = "quantom-paqet-x" ]; then
         ui_box_kv "Listener" "0.0.0.0:${SERVER_PORT} (${PAQET_IFACE} ${PAQET_LOCAL_IP})" "$C_ACCENT" 13
         ui_box_kv "GW MAC" "${PAQET_ROUTER_MAC}" "$C_GOLD" 13
@@ -4893,6 +5471,29 @@ def inspect_one(cfg_path, unit_path):
             elif pq_role or m_role:
                 r = str(pq_role or m_role.group(1)).strip()
                 role = "server" if r == "client" else ("client" if r == "server" else r)
+    elif (
+        "DaggerConnect wattun" in text
+        or "DaggerConnect-wattun" in unit_txt
+        or (isinstance(parsed_yaml, dict) and parsed_yaml.get("carrier") and parsed_yaml.get("mode") in ("client", "server"))
+    ):
+        wt_c = (parsed_yaml.get("carrier") if isinstance(parsed_yaml, dict) else None) or ""
+        if not wt_c:
+            m_c = re.search(r'(?m)^carrier:\s*["\x27]?([a-z0-9:+-]+)["\x27]?', text)
+            if m_c: wt_c = m_c.group(1)
+        wt_m = (parsed_yaml.get("mode") if isinstance(parsed_yaml, dict) else None) or ""
+        if not wt_m:
+            m_m = re.search(r'(?m)^mode:\s*["\x27]?(client|server)["\x27]?', text)
+            if m_m: wt_m = m_m.group(1)
+        transport = f"wattun/{wt_c}" if wt_c else "wattun"
+        role = "server" if wt_m == "client" else ("client" if wt_m == "server" else wt_m or "-")
+        m_peer = re.search(r'(?m)^peer:\s*["\x27]?([^"\x27\n#]+)["\x27]?', text)
+        m_lst = re.search(r'(?m)^listen:\s*["\x27]?([^"\x27\n#]+)["\x27]?', text)
+        if m_peer:
+            endpoint = f"-> {m_peer.group(1).strip()}"
+        elif m_lst:
+            endpoint = f"listen {m_lst.group(1).strip()}"
+        else:
+            endpoint = f"raw {wt_c}" if wt_c else "-"
     elif isinstance(parsed_yaml, dict) and (parsed_yaml.get("mode") or parsed_yaml.get("transport")):
         role, transport, endpoint = extract_dc_meta(parsed_yaml)
     else:
@@ -5737,6 +6338,19 @@ except Exception:
     PAIR_PAQET_BLOCK="${PAQET_BLOCK:-aes-128-gcm}" \
     PAIR_PAQET_MTU="${PAQET_MTU:-1350}" \
     PAIR_PAQET_CONN="${PAQET_CONN:-6}" \
+    PAIR_WT_CARRIER="${WATTUN_CARRIER:-ipip}" \
+    PAIR_WT_FEC="${WATTUN_FEC:-auto}" \
+    PAIR_WT_ALLOW="${WATTUN_ALLOW_PORTS:-}" \
+    PAIR_WT_REV="${WATTUN_REVERSE:-false}" \
+    PAIR_WT_BOND="${WATTUN_BOND_MODE:-balanced}" \
+    PAIR_WT_MTU="${WATTUN_MTU:-}" \
+    PAIR_WT_BATCH="${WATTUN_BATCH:-on}" \
+    PAIR_WT_PING="${WATTUN_PING_EVERY:-}" \
+    PAIR_WT_HDR="${WATTUN_HDR_MASK:-}" \
+    PAIR_WT_MIMIC="${WATTUN_TCP_MIMIC:-}" \
+    PAIR_WT_UDPDNS="${WATTUN_UDP_DNS:-}" \
+    PAIR_WT_SESS="${WATTUN_SESSIONS:-}" \
+    PAIR_WT_CONNS="${WATTUN_CONNS:-}" \
     python3 -c '
 import base64, json, os
 e = os.environ
@@ -5792,6 +6406,28 @@ elif tr == "quantom-paqet-x":
     d["pq_block"] = e["PAIR_PAQET_BLOCK"]
     d["pq_mtu"] = int(e["PAIR_PAQET_MTU"])
     d["pq_conn"] = int(e["PAIR_PAQET_CONN"])
+elif tr == "wattun":
+    d["wt_carrier"] = e["PAIR_WT_CARRIER"]
+    d["wt_fec"] = e["PAIR_WT_FEC"]
+    if e.get("PAIR_WT_ALLOW"):
+        d["wt_allow"] = e["PAIR_WT_ALLOW"]
+    if e.get("PAIR_WT_REV") == "true":
+        d["wt_rev"] = True
+    if e.get("PAIR_WT_BOND") and "+" in e["PAIR_WT_CARRIER"]:
+        d["wt_bond"] = e["PAIR_WT_BOND"]
+    for ek, dk in (
+        ("PAIR_WT_MTU", "wt_mtu"),
+        ("PAIR_WT_BATCH", "wt_batch"),
+        ("PAIR_WT_PING", "wt_ping"),
+        ("PAIR_WT_HDR", "wt_hdr"),
+        ("PAIR_WT_MIMIC", "wt_mimic"),
+        ("PAIR_WT_UDPDNS", "wt_udpdns"),
+        ("PAIR_WT_SESS", "wt_sess"),
+        ("PAIR_WT_CONNS", "wt_conns"),
+    ):
+        v = e.get(ek, "").strip()
+        if v:
+            d[dk] = v
 raw = json.dumps(d, separators=(",", ":")).encode("utf-8")
 tok = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 print("dc-pair://" + tok)
@@ -5834,6 +6470,9 @@ vals = {
     "TUN_LOCAL_IP": doc.get("server_local_ip", ""),
     "TUN_PEER_IP": doc.get("client_ip", ""),
     "PAQET_PEER_IP": doc.get("client_ip", ""),
+    "WATTUN_PEER_IP": doc.get("client_ip", ""),
+    "WATTUN_CARRIER": spec.get("wattun_carrier", "ipip"),
+    "WATTUN_FEC": spec.get("wattun_fec", "auto"),
     "TUN_PROFILE": spec.get("tun_profile", "tcp"),
     "TUN_DCPI": "yes" if spec.get("dcpi") else "no",
     "DC6_IPV6": doc.get("server_ip6", "::") or "::",
@@ -5862,6 +6501,9 @@ PY
     if [ "$TRANSPORT" = "quantom-paqet-x" ]; then
         ensure_paqet_binary
         ask_service_name "$def_name" "yaml"
+    elif [ "$TRANSPORT" = "wattun" ]; then
+        ensure_wattun_binary
+        ask_service_name "$def_name" "yaml"
     else
         ask_service_name "$def_name"
     fi
@@ -5870,6 +6512,14 @@ PY
 
     if [ "$TRANSPORT" = "xhttps" ] && [ "$XHTTP_CDN" = "true" ]; then
         PORT="$XHTTP_CDN_PORT"
+    elif [ "$TRANSPORT" = "wattun" ]; then
+        if wattun_carrier_needs_port "$WATTUN_CARRIER"; then
+            ask_num_range PORT "Remote Exit tunnel port for ${WATTUN_CARRIER}" "$PORT" 1 65535
+        else
+            PORT="0"
+            info "Raw IP carrier (${WATTUN_CARRIER}) uses no tunnel port."
+        fi
+        echo ""
     elif [ "$TRANSPORT" = "quantom-paqet-x" ]; then
         PORT=$(pick_smart_port "$PORT" "" paqet)
         ask_num_range PORT "Remote Client listen port (avoid 22/80/443)" "$PORT" 1 65535
@@ -5932,6 +6582,19 @@ PY
         done
     fi
 
+    if [ "$TRANSPORT" = "wattun" ]; then
+        WATTUN_REVERSE="false"
+        WATTUN_BOND_MODE="balanced"
+        WATTUN_BATCH="on"
+        if [ -z "$WATTUN_PEER_IP" ] || ! validate_ip "$WATTUN_PEER_IP"; then
+            while true; do
+                ask_required WATTUN_PEER_IP "Remote Exit IPv4 (Foreign server)"
+                validate_ip "$WATTUN_PEER_IP" && break
+                warn "Enter a valid IPv4 address."
+            done
+        fi
+    fi
+
     if [ "$TRANSPORT" = "quantom-paqet-x" ]; then
         PAQET_MODE="fast"
         PAQET_BLOCK="aes-128-gcm"
@@ -5980,6 +6643,10 @@ PY
                      "$XHTTP_CDN" "$XHTTP_CDN_HOST" "$XHTTP_CDN_PORT" "$XHTTP_CDN_IPS" "$XHTTP_INSECURE" \
                      "$XHTTP_CDN_POOL" "$XHTTP_PEER_IP" "${PORTS[@]}" ;;
         tun)     write_server_config_tun     "$PORT" "$PSK" "$TUN_LOCAL_IP" "$TUN_PEER_IP" "$TUN_LOCAL_ADDR" "$TUN_REMOTE_ADDR" "$TUN_ENCAP" "$TUN_PROFILE" "$TUN_IFACE" "$TUN_SPOOF_SRC" "$TUN_SPOOF_DST" "$TUN_DCPI" "$TUN_NAME" "$TUN_HEARTBEAT_SEC" "$TUN_IDLE_TIMEOUT_SEC" "${PORTS[@]}" ;;
+        wattun)
+            WATTUN_ALLOW_PORTS=$(IFS=','; echo "${PORTS[*]}")
+            write_server_config_wattun "$WATTUN_PEER_IP" "$PORT" "$PSK" "$WATTUN_CARRIER" "$WATTUN_FEC" "$WATTUN_SNI" "${PORTS[@]}"
+            ;;
         quantom-paqet-x) write_server_config_quantom_paqet_x "$PAQET_PEER_IP" "$PORT" "$PSK" "$PAQET_IFACE" "$PAQET_LOCAL_IP" "$PAQET_ROUTER_MAC" "$PAQET_MODE" "$PAQET_BLOCK" "$PAQET_MTU" "$PAQET_CONN" "${PORTS[@]}" ;;
     esac
     config_write_end
@@ -6064,6 +6731,19 @@ vals = {
     "PAQET_BLOCK": d.get("pq_block", "aes-128-gcm"),
     "PAQET_MTU": str(d.get("pq_mtu", 1350)),
     "PAQET_CONN": str(d.get("pq_conn", 6)),
+    "WATTUN_CARRIER": d.get("wt_carrier", "ipip"),
+    "WATTUN_FEC": d.get("wt_fec", "auto"),
+    "WATTUN_ALLOW_PORTS": d.get("wt_allow", ""),
+    "WATTUN_REVERSE": "true" if d.get("wt_rev") else "false",
+    "WATTUN_BOND_MODE": d.get("wt_bond", "balanced"),
+    "WATTUN_MTU": str(d.get("wt_mtu", "")),
+    "WATTUN_BATCH": str(d.get("wt_batch", "on")),
+    "WATTUN_PING_EVERY": str(d.get("wt_ping", "")),
+    "WATTUN_HDR_MASK": str(d.get("wt_hdr", "")),
+    "WATTUN_TCP_MIMIC": str(d.get("wt_mimic", "")),
+    "WATTUN_UDP_DNS": str(d.get("wt_udpdns", "")),
+    "WATTUN_SESSIONS": str(d.get("wt_sess", "")),
+    "WATTUN_CONNS": str(d.get("wt_conns", "")),
 }
 for k, v in vals.items():
     print(f"{k}={shlex.quote(str(v))}")
@@ -6072,7 +6752,11 @@ PY
 
     eval "$parsed"
     validate_label "$LABEL" || error "Invalid service name in pair link."
-    [[ "$SERVER_PORT" =~ ^[0-9]{1,5}$ ]] && [ "$((10#$SERVER_PORT))" -ge 1 ] && [ "$((10#$SERVER_PORT))" -le 65535 ] || error "Invalid port in pair link."
+    if [ "$TRANSPORT" = "wattun" ] && ! wattun_carrier_needs_port "${WATTUN_CARRIER:-ipip}"; then
+        SERVER_PORT=0
+    else
+        [[ "$SERVER_PORT" =~ ^[0-9]{1,5}$ ]] && [ "$((10#$SERVER_PORT))" -ge 1 ] && [ "$((10#$SERVER_PORT))" -le 65535 ] || error "Invalid port in pair link."
+    fi
     SERVER_PORT=$((10#$SERVER_PORT))
     if [ -n "$SERVER_IP" ]; then
         validate_ip "$SERVER_IP" || error "Invalid server IP in pair link."
@@ -6090,6 +6774,11 @@ PY
             ask _PAQET_PAIR_P22 "Continue anyway? (y/n)" "n"
             [ "$_PAQET_PAIR_P22" = "y" ] || [ "$_PAQET_PAIR_P22" = "Y" ] || error "Aborted to protect SSH on port 22."
         fi
+    elif [ "$TRANSPORT" = "wattun" ]; then
+        ensure_wattun_binary
+        CONFIG_FMT="yaml"
+        cfg_ext="yaml"
+        VERSION="$WATTUN_VERSION"
     fi
 
     if service_name_taken_by_system "$LABEL"; then
@@ -6188,6 +6877,8 @@ PY
         if [ -n "$TUN_SPOOF_SRC" ] || [ -n "$TUN_SPOOF_DST" ]; then
             info "Spoof     : src=${TUN_SPOOF_SRC:-none}  dst=${TUN_SPOOF_DST:-none} (swapped from server)"
         fi
+    elif [ "$TRANSPORT" = "wattun" ]; then
+        info "Carrier   : ${WATTUN_CARRIER} | FEC: ${WATTUN_FEC} | Allow: ${WATTUN_ALLOW_PORTS:-any}"
     elif [ "$TRANSPORT" = "quantom-paqet-x" ]; then
         info "Listener  : 0.0.0.0:${SERVER_PORT} (${PAQET_IFACE} ${PAQET_LOCAL_IP})"
     else
@@ -6219,6 +6910,7 @@ PY
                      "$XHTTP_INSECURE" "$XHTTP_CDN" "$XHTTP_CDN_HOST" "$XHTTP_CDN_PORT" "$XHTTP_CDN_IPS" \
                      "$XHTTP_ORIGIN_PORT" "$CERT_FILE" "$KEY_FILE" "$XHTTP_PUBLIC_IP" ;;
         tun)     write_client_config_tun     "$SERVER_PORT" "$PSK" "$TUN_LOCAL_IP" "$TUN_PEER_IP" "$TUN_LOCAL_ADDR" "$TUN_REMOTE_ADDR" "$TUN_ENCAP" "$TUN_PROFILE" "$TUN_IFACE" "$TUN_SPOOF_SRC" "$TUN_SPOOF_DST" "$TUN_DCPI" "$TUN_NAME" "$TUN_HEARTBEAT_SEC" "$TUN_IDLE_TIMEOUT_SEC" ;;
+        wattun) write_client_config_wattun "$SERVER_PORT" "$PSK" "$WATTUN_CARRIER" "$WATTUN_FEC" "$WATTUN_ALLOW_PORTS" "$SERVER_IP" ;;
         quantom-paqet-x) write_client_config_quantom_paqet_x "$SERVER_PORT" "$PSK" "$PAQET_IFACE" "$PAQET_LOCAL_IP" "$PAQET_ROUTER_MAC" "$PAQET_MODE" "$PAQET_BLOCK" "$PAQET_MTU" ;;
         *)       error "Unsupported transport in pair link: ${TRANSPORT}" ;;
     esac
@@ -6240,6 +6932,9 @@ PY
         if [ -n "$TUN_SPOOF_SRC" ] || [ -n "$TUN_SPOOF_DST" ]; then
             ui_box_kv "Spoof" "src=${TUN_SPOOF_SRC:-none} dst=${TUN_SPOOF_DST:-none}" "$C_GOLD" 13
         fi
+    elif [ "$TRANSPORT" = "wattun" ]; then
+        ui_box_kv "Carrier" "${WATTUN_CARRIER} | FEC: ${WATTUN_FEC}" "$C_ACCENT" 13
+        ui_box_kv "Allowlist" "${WATTUN_ALLOW_PORTS:-any port}" "$C_WHITE" 13
     elif [ "$TRANSPORT" = "quantom-paqet-x" ]; then
         ui_box_kv "Listener" "0.0.0.0:${SERVER_PORT} (${PAQET_IFACE} ${PAQET_LOCAL_IP})" "$C_ACCENT" 13
         ui_box_kv "GW MAC" "${PAQET_ROUTER_MAC}" "$C_GOLD" 13
@@ -6258,6 +6953,7 @@ linktest_listen() {
     [ -f "$BUNDLE_DIR/tester.py" ] || error "Missing tester.py beside install.sh."
     ensure_launcher server
     ensure_paqet_binary
+    ensure_wattun_binary
     install_openssl
     SERVER_PUBLIC_IP=""
     ask_server_public_ip
@@ -6269,6 +6965,7 @@ linktest_listen() {
     python3 "$BUNDLE_DIR/tester.py" server \
         --launcher "$LAUNCHER" \
         --paqet "$PAQET_BIN" \
+        --wattun "$WATTUN_BIN" \
         --ip "$SERVER_PUBLIC_IP" \
         --ctrl-port "$ctrl_port" \
         --tunnel-port "$tunnel_port" \
@@ -6328,8 +7025,9 @@ linktest_probe() {
     [ -f "$BUNDLE_DIR/tester.py" ] || error "Missing tester.py beside install.sh."
     ensure_launcher client
     ensure_paqet_binary
+    ensure_wattun_binary
     install_openssl
-    local -a args=(client --launcher "$LAUNCHER" --paqet "$PAQET_BIN" --link "$link" --mode "$mode")
+    local -a args=(client --launcher "$LAUNCHER" --paqet "$PAQET_BIN" --wattun "$WATTUN_BIN" --link "$link" --mode "$mode")
     if [ -n "$only_ids" ]; then
         args+=(--only "$only_ids")
     fi
@@ -6341,7 +7039,7 @@ linktest_probe() {
 
 linktest_menu() {
     hr "End-to-End Tunnel Tester"
-    ui_box_top "Tunnel Benchmark Suite" "20 transports"
+    ui_box_top "Tunnel Benchmark Suite" "30 transports"
     ui_box_line "${C_MUTED}Real speed, ping, jitter & stability test between Server and Client.${NC}"
     ui_box_sep
     ui_box_line "  ${C_GOLD}1)${NC} ${C_WHITE}Server${NC}  ${C_MUTED}Generate Test Link & wait for Client${NC}"
@@ -6426,7 +7124,7 @@ linktest_menu() {
 
 show_banner() {
     local dash_ip="" svc_total=0 svc_running=0 svc s_state
-    local svc_pill core_pill paqet_pill
+    local svc_pill core_pill paqet_pill wattun_pill
 
     dash_ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src") {print $(i+1); exit}}' || true)
     [ -z "$dash_ip" ] && dash_ip="local"
@@ -6459,6 +7157,11 @@ show_banner() {
     else
         paqet_pill="${C_MUTED}${SYM_OFF}${NC}"
     fi
+    if [ -x "$WATTUN_BIN" ]; then
+        wattun_pill="${C_OK}${SYM_OK}${NC}"
+    else
+        wattun_pill="${C_MUTED}${SYM_OFF}${NC}"
+    fi
 
     echo ""
     ui_box_top "CONTROL PANEL" "v5.0.0 ${SYM_SEP} amd64"
@@ -6477,7 +7180,7 @@ show_banner() {
     fi
     ui_box_center "${LOGO_T1}T U N N E L${NC}  ${C_MUTED}${SYM_SEP}${NC}  ${C_ACCENT2}${SYM_DIA} Patched By @CyberPatcher${NC}  ${C_MUTED}${SYM_SEP}${NC}  ${C_ACCENT}v5.0.0${NC}"
     ui_box_sep
-    ui_box_center "${C_MUTED}IPv4:${NC} ${C_WHITE}${dash_ip}${NC}  ${C_MUTED}|${NC}  ${C_MUTED}Tunnels:${NC} ${svc_pill}  ${C_MUTED}|${NC}  ${C_MUTED}Core:${NC} ${core_pill}  ${C_MUTED}|${NC}  ${C_MUTED}Paqet:${NC} ${paqet_pill}"
+    ui_box_center "${C_MUTED}IPv4:${NC} ${C_WHITE}${dash_ip}${NC}  ${C_MUTED}|${NC}  ${C_MUTED}Tunnels:${NC} ${svc_pill}  ${C_MUTED}|${NC}  ${C_MUTED}Core:${NC} ${core_pill}  ${C_MUTED}|${NC}  ${C_MUTED}Paqet:${NC} ${paqet_pill}  ${C_MUTED}|${NC}  ${C_MUTED}WatTun:${NC} ${wattun_pill}"
     ui_box_bottom
 }
 
@@ -6494,7 +7197,7 @@ show_menu() {
         echo ""
         ui_box_top "Command Center" "Select 0-12"
         ui_menu_row "${C_ACCENT}${SYM_DIA} DEPLOY${NC}"                                        "${C_GOLD}${SYM_STAR} DIAGNOSE${NC}"
-        ui_menu_row "  ${C_GOLD}[ 1]${NC} ${C_WHITE}Install Server${NC}  ${C_MUTED}(Entry)${NC}"  "  ${C_GOLD}[11]${NC} ${C_WHITE}Tunnel Tester${NC}   ${C_ACCENT}(20 protos)${NC}"
+        ui_menu_row "  ${C_GOLD}[ 1]${NC} ${C_WHITE}Install Server${NC}  ${C_MUTED}(Entry)${NC}"  "  ${C_GOLD}[11]${NC} ${C_WHITE}Tunnel Tester${NC}   ${C_ACCENT}(30 protos)${NC}"
         ui_menu_row "  ${C_GOLD}[ 2]${NC} ${C_WHITE}Install Client${NC}  ${C_MUTED}(Exit)${NC}"   "${C_ACCENT2}${SYM_DIA} SYSTEM${NC}"
         ui_menu_row "${C_ACCENT}${SYM_DIA} MANAGE${NC}"                                        "  ${C_GOLD}[ 8]${NC} ${C_WHITE}Remove Service${NC}"
         ui_menu_row "  ${C_GOLD}[ 3]${NC} ${C_WHITE}Service Status${NC}  ${C_MUTED}(Panel)${NC}"  "  ${C_GOLD}[ 9]${NC} ${C_WHITE}Core Version${NC}"

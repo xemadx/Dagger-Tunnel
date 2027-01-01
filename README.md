@@ -35,3 +35,14 @@ dagger
   - `runtime.tar.gz`
   - `runtime-manifest.json`
   - `SHA256SUMS`
+
+### پشتیبانی کامل از WatTunnel v5.0.2 (گزینه `15` + اسکنر `30 پروتکل`)
+
+گزینه **`15) wattun`** به منوی انتخاب ترنسپورت اضافه شده است و از باینری رسمی [JohnWatsoon/WatTunnel](https://github.com/JohnWatsoon/WatTunnel) (لایسنس MIT، نسخه `v5.0.2`) با بررسی چک‌سام `SHA-256` استفاده می‌کند:
+- دانلود خودکار و ایمن باینری `wattun-linux-amd64` در `/usr/local/bin/wattun` (در صورت نبودن فایل لوکال)
+- پشتیبانی از حامل‌های لایه ۳ (`ipip`، `gre`، `sit`، `xfrm-ipsec`، `icmp`) و حامل‌های پورت‌دار (`srtp-direct`، `tcp`، `wss`، `tls` و bonding دلخواه مثل `icmp+ipip`)
+- پشتیبانی از `fec: auto|off`، hot-reload لیست `ports:` و جفت‌سازی یک‌دستوره با لینک `dc-pair://`
+- نمایش وضعیت `WatTun` در بنر پنل و تشخیص کامل سرویس‌های `wattun/<carrier>` در لیست سرویس‌ها
+- **ادغام در اسکنر (`[11] Tunnel Tester`):** بنچمارک مستقیم 10 حامل کلیدی WatTunnel (`ipip`، `gre`، `sit`، `xfrm-ipsec`، `icmp`، `srtp-direct`، `tcp`، `tls`، `wss`، `grpc`) کنار 20 پروتکل DaggerConnect، با امکان استقرار فوری برنده و تولید لینک `dc-pair://`
+- **قابلیت‌های پیشرفته کامل:** `reverse`، `bonding` (`+`) و `bond-mode` (`balanced`/`active-backup`/`replicate`/`adaptive`)، `mtu`، `batch`، `ping-every`، `metrics`، `hdr-mask`، `tcp-mimic`، `fake-sni` + `fake-mode`، `udp-hop`، `udp-dns`، `sessions`، `conns`، `state-dir` و `limits:`
+- **قابلیت میزبانی اختصاصی:** تغییر منبع دانلود با متغیر `DAGGER_WATTUN_URL` (و لایسنس MIT)

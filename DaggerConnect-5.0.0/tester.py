@@ -444,6 +444,69 @@ def generate_self_signed_cert(directory, common_name="daggerconnect.local"):
 MAC_RE = re.compile(r"^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
 
 
+def resolve_wattun_binary(cli_arg=""):
+    candidates = [
+        cli_arg,
+        "/usr/local/bin/wattun",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "wattun"),
+        shutil.which("wattun") or "",
+    ]
+    for c in candidates:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return ""
+
+
+WATTUN_RAW_CARRIERS = frozenset({
+    "icmp", "gre", "ipip", "sit", "6to4", "xfrm-ipsec", "etherip", "l2tpv3",
+})
+
+
+def wattun_needs_port(carrier):
+    return carrier not in WATTUN_RAW_CARRIERS
+
+
+def build_wattun_config(role, spec, ctx):
+    """Build WatTunnel YAML text.
+
+    DaggerConnect 'server' (Entry/Iran) maps to WatTunnel mode='client'.
+    DaggerConnect 'client' (Exit/Foreign) maps to WatTunnel mode='server'.
+    """
+    carrier = spec.get("wattun_carrier", "ipip")
+    fec = spec.get("wattun_fec", "auto")
+    psk = ctx["psk"]
+    needs_port = wattun_needs_port(carrier)
+    tport = int(ctx.get("tunnel_port", 24444))
+    if role == "server":
+        peer = f"{ctx['client_ip']}:{tport}" if needs_port else str(ctx["client_ip"])
+        lines = [
+            "mode: client",
+            f"carrier: {carrier}",
+            f"peer: {json.dumps(peer)}",
+            f"key: {json.dumps(psk)}",
+            f"fec: {fec}",
+            "batch: on",
+            "bind: 127.0.0.1",
+            "ports:",
+            f"  - {int(ctx['map_bind'])}:{int(ctx['map_target'])}",
+        ]
+    else:
+        lines = [
+            "mode: server",
+            f"carrier: {carrier}",
+        ]
+        if needs_port:
+            lines.append(f'listen: ":{tport}"')
+        lines += [
+            f"key: {json.dumps(psk)}",
+            f"fec: {fec}",
+            "batch: on",
+            "ports:",
+            f"  - {int(ctx['map_target'])}",
+        ]
+    return "\n".join(lines) + "\n"
+
+
 def resolve_paqet_binary(cli_arg=""):
     cands = []
     if cli_arg:
@@ -1047,20 +1110,27 @@ def resolve_server_public_ip(ip_arg, fallback_ip):
 
 
 class CoreRunner:
-    def __init__(self, launcher, workdir, extra_env=None, paqet_bin=""):
+    def __init__(self, launcher, workdir, extra_env=None, paqet_bin="", wattun_bin=""):
         self.launcher = launcher
         self.paqet_bin = paqet_bin
+        self.wattun_bin = wattun_bin
         self.workdir = workdir
         self.extra_env = dict(extra_env or {})
         self.proc = None
         self.log_path = None
         self._iptables_undo = []
 
-    def start(self, config_doc, tag, extra_env=None, is_paqet=False, paqet_role="", tunnel_port=0, peer_ip=""):
+    def start(self, config_doc, tag, extra_env=None, is_paqet=False, paqet_role="", tunnel_port=0, peer_ip="", is_wattun=False):
         self.stop()
         self.log_path = os.path.join(self.workdir, f"{tag}.log")
         env = os.environ.copy()
-        if is_paqet:
+        if is_wattun:
+            cfg_path = os.path.join(self.workdir, f"{tag}.yaml")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                f.write(config_doc if isinstance(config_doc, str) else "\n".join(dump_simple_yaml(config_doc)) + "\n")
+            os.chmod(cfg_path, 0o600)
+            cmd = [self.wattun_bin, "-config", cfg_path]
+        elif is_paqet:
             cfg_path = os.path.join(self.workdir, f"{tag}.yaml")
             yaml_text = "\n".join(dump_simple_yaml(config_doc)) + "\n"
             with open(cfg_path, "w", encoding="utf-8") as f:
@@ -1103,6 +1173,9 @@ class CoreRunner:
             "server listening for packets",
             "TCP forwarder listening",
             "client IPv4:",
+            "scepter: channel up",
+            "wattun server up",
+            "wattun client up",
         )
         while time.monotonic() < deadline:
             if not self.is_alive():
@@ -1139,7 +1212,7 @@ class CoreRunner:
             return ""
         err_lines = [
             ln for ln in lines
-            if any(k in ln for k in ("[FATAL]", "[ERROR]", "failed to", "encountered an error", "validation failed"))
+            if any(k in ln for k in ("[FATAL]", "[ERROR]", "failed to", "encountered an error", "validation failed", "no reply from the server", "unknown key", "bind:", "permission denied", "address already in use"))
         ]
         chosen = err_lines[-1] if err_lines else lines[-1]
         chosen = re.sub(r"^\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\s+", "", chosen)
@@ -1447,7 +1520,42 @@ def probe_tunnel_from_server(targets, connect_timeout, ping_count, stream_secs, 
     total_up = sum(up_bytes)
     up_mbps = round((total_up * 8.0) / (t_up * 1_000_000.0), 2)
 
-    ok = total_down > 0 and total_up > 0
+    # 5. Post-burst liveness check: catch stateful DPI that kills/blackholes a flow after bulk payload.
+    min_sustained_bytes = 65536
+    sustained_ok = total_down >= min_sustained_bytes and total_up >= min_sustained_bytes
+    post_ok = False
+    if sustained_ok:
+        ps = None
+        pf = None
+        try:
+            ps = socket.create_connection((host, port), timeout=3.0)
+            ps.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            ps.settimeout(3.0)
+            pf = ps.makefile("rwb", buffering=0)
+            pf.write(b"HELLO\n")
+            if b"DAGGER_OK" in pf.readline(64):
+                pongs = 0
+                for seq in range(2):
+                    pf.write(f"PING post-{seq}\n".encode("ascii"))
+                    if pf.readline(64).startswith(b"PONG"):
+                        pongs += 1
+                post_ok = pongs == 2
+        except Exception:
+            post_ok = False
+        finally:
+            try:
+                if pf is not None:
+                    pf.close()
+            except Exception:
+                pass
+            try:
+                if ps is not None:
+                    ps.close()
+            except Exception:
+                pass
+
+    stream_err_total = sum(down_errs) + sum(up_errs)
+    ok = sustained_ok and post_ok and stream_err_total < (streams * 2)
     res = {
         "ok": ok,
         "connect_ms": connect_ms,
@@ -1458,15 +1566,26 @@ def probe_tunnel_from_server(targets, connect_timeout, ping_count, stream_secs, 
         "loss_pct": loss_pct,
         "down_mbps": down_mbps,
         "up_mbps": up_mbps,
-        "stream_errs": sum(down_errs) + sum(up_errs),
+        "down_bytes": total_down,
+        "up_bytes": total_up,
+        "post_ok": post_ok,
+        "stream_errs": stream_err_total,
     }
     if not ok:
         if total_down == 0 and total_up == 0:
             res["error"] = "no tunnel throughput (0 bytes received)"
         elif total_down == 0:
             res["error"] = "download stalled (0 bytes received)"
-        else:
+        elif total_up == 0:
             res["error"] = "upload stalled (0 bytes confirmed by peer)"
+        elif total_down < min_sustained_bytes:
+            res["error"] = f"download DPI stall ({total_down}B < {min_sustained_bytes}B)"
+        elif total_up < min_sustained_bytes:
+            res["error"] = f"upload DPI stall ({total_up}B < {min_sustained_bytes}B)"
+        elif not post_ok:
+            res["error"] = "post-burst liveness failed (DPI blackhole/stall)"
+        else:
+            res["error"] = f"excessive stream errors ({stream_err_total})"
     return res
 
 
@@ -1685,7 +1804,8 @@ def run_server_mode(args):
     server_local_ip = detect_local_ipv4("1.1.1.1")
     server_pub_ip = resolve_server_public_ip(args.ip, server_local_ip)
     paqet_bin = resolve_paqet_binary(getattr(args, "paqet", ""))
-    runner = CoreRunner(args.launcher, workdir, extra_env={"DC_SERVER_PUBLIC_IP": server_pub_ip}, paqet_bin=paqet_bin)
+    wattun_bin = resolve_wattun_binary(getattr(args, "wattun", ""))
+    runner = CoreRunner(args.launcher, workdir, extra_env={"DC_SERVER_PUBLIC_IP": server_pub_ip}, paqet_bin=paqet_bin, wattun_bin=wattun_bin)
     srv_ip6 = detect_global_ipv6()
     psk = secrets.token_hex(32)
     token = secrets.token_hex(12)
@@ -1771,6 +1891,10 @@ def run_server_mode(args):
                     state["server_local_ip"] = srv_local
                     if spec.get("cf"):
                         state["cf_cfg"] = spec["cf"]
+                    if spec["transport"] == "wattun":
+                        if not wattun_bin:
+                            cprint(f"  [{data.get('idx', '?')}/{data.get('total', '?')}] Server skipping {spec['label']} (wattun binary missing)")
+                            return self._reply(200, {"ok": False, "skipped": True, "reason": "wattun binary missing on server"})
                     if spec["transport"] == "quantom-paqet-x":
                         if not paqet_bin:
                             cprint(f"  [{data.get('idx', '?')}/{data.get('total', '?')}] Server skipping {spec['label']} (quantom-paqet-x binary missing)")
@@ -1801,7 +1925,11 @@ def run_server_mode(args):
                         "srv_tun_name": srv_tun_name,
                         "cli_tun_name": cli_tun_name,
                     }
-                    if spec["transport"] == "quantom-paqet-x":
+                    if spec["transport"] == "wattun":
+                        wt_cfg = build_wattun_config("server", spec, ctx)
+                        cprint(f"  [{data.get('idx', '?')}/{data.get('total', '?')}] Server starting: {BOLD}{spec['label']}{NC} ...", end="")
+                        runner.start(wt_cfg, f"srv-{spec['id']}", is_wattun=True)
+                    elif spec["transport"] == "quantom-paqet-x":
                         ctx["paqet_net"] = paqet_net
                         cfg = build_paqet_config("server", ctx)
                         cprint(f"  [{data.get('idx', '?')}/{data.get('total', '?')}] Server starting: {BOLD}{spec['label']}{NC} ...", end="")
@@ -1960,6 +2088,16 @@ def build_test_suite(has_ipv6, cf_cfg=None):
         {"id": "tun-bip", "label": "tun / bip", "transport": "tun", "tun_profile": "bip"},
         {"id": "tun-dcpi", "label": "tun / dcpi", "transport": "tun", "tun_profile": "tcp", "dcpi": True},
         {"id": "quantom-paqet-x", "label": "quantom-paqet-x", "transport": "quantom-paqet-x"},
+        {"id": "wattun-ipip", "label": "wattun / ipip", "transport": "wattun", "wattun_carrier": "ipip", "wattun_fec": "auto"},
+        {"id": "wattun-gre", "label": "wattun / gre", "transport": "wattun", "wattun_carrier": "gre", "wattun_fec": "auto"},
+        {"id": "wattun-sit", "label": "wattun / sit", "transport": "wattun", "wattun_carrier": "sit", "wattun_fec": "auto"},
+        {"id": "wattun-xfrm", "label": "wattun / xfrm", "transport": "wattun", "wattun_carrier": "xfrm-ipsec", "wattun_fec": "auto"},
+        {"id": "wattun-icmp", "label": "wattun / icmp", "transport": "wattun", "wattun_carrier": "icmp", "wattun_fec": "auto"},
+        {"id": "wattun-srtp", "label": "wattun / srtp", "transport": "wattun", "wattun_carrier": "srtp-direct", "wattun_fec": "auto"},
+        {"id": "wattun-tcp", "label": "wattun / tcp", "transport": "wattun", "wattun_carrier": "tcp", "wattun_fec": "auto"},
+        {"id": "wattun-tls", "label": "wattun / tls", "transport": "wattun", "wattun_carrier": "tls", "wattun_fec": "auto"},
+        {"id": "wattun-wss", "label": "wattun / wss", "transport": "wattun", "wattun_carrier": "wss", "wattun_fec": "auto"},
+        {"id": "wattun-grpc", "label": "wattun / grpc", "transport": "wattun", "wattun_carrier": "grpc", "wattun_fec": "auto"},
     ]
     if has_ipv6:
         suite.append({"id": "dc6", "label": "dc6 (IPv6)", "transport": "dc6"})
@@ -2028,6 +2166,8 @@ def pick_protocols_tui(include_cf=False, test_mode="full"):
             return "anti-DPI"
         if tr == "quantom-paqet-x":
             return "KCP/pcap"
+        if tr == "wattun":
+            return "WatTun L3" if not wattun_needs_port(spec.get("wattun_carrier", "ipip")) else "WatTun"
         if tr == "dc6":
             return "IPv6"
         if tr in ("wss", "https", "xhttps"):
@@ -2295,6 +2435,7 @@ def run_client_mode(args):
         }
 
     paqet_bin = resolve_paqet_binary(getattr(args, "paqet", ""))
+    wattun_bin = resolve_wattun_binary(getattr(args, "wattun", ""))
     suite = build_test_suite(has_ipv6, cf_cfg)
     only_raw = getattr(args, "only", "")
     if only_raw:
@@ -2309,7 +2450,7 @@ def run_client_mode(args):
     total = len(suite)
     workdir = tempfile.mkdtemp(prefix="dc-test-cli-")
     os.chmod(workdir, 0o700)
-    runner = CoreRunner(args.launcher, workdir, paqet_bin=paqet_bin)
+    runner = CoreRunner(args.launcher, workdir, paqet_bin=paqet_bin, wattun_bin=wattun_bin)
     cert, key = generate_self_signed_cert(workdir, args.cf_domain or "daggerconnect.local")
 
     echo_port = pick_free_tcp_port()
@@ -2330,6 +2471,11 @@ def run_client_mode(args):
                 results.append({"label": label, "skipped": True, "reason": "openssl missing on client"})
                 continue
             paqet_net = None
+            if spec["transport"] == "wattun":
+                if not wattun_bin:
+                    cprint(f"  [{idx:2d}/{total}] {label:<18} -> {YELLOW}SKIP{NC} (wattun binary missing on client)")
+                    results.append({"label": label, "skipped": True, "reason": "wattun binary missing on client"})
+                    continue
             if spec["transport"] == "quantom-paqet-x":
                 if not paqet_bin:
                     cprint(f"  [{idx:2d}/{total}] {label:<18} -> {YELLOW}SKIP{NC} (quantom-paqet-x binary missing on client)")
@@ -2390,7 +2536,11 @@ def run_client_mode(args):
                 "tun_ra": srv_resp.get("tun_ra", "10.255.254.2"),
                 "cli_tun_name": srv_resp.get("cli_tun_name", "dctst0"),
             }
-            if spec["transport"] == "quantom-paqet-x":
+            if spec["transport"] == "wattun":
+                ctx["map_target"] = echo_port
+                wt_cfg = build_wattun_config("client", spec, ctx)
+                runner.start(wt_cfg, f"cli-{spec['id']}", is_wattun=True)
+            elif spec["transport"] == "quantom-paqet-x":
                 ctx["paqet_net"] = paqet_net
                 cfg = build_paqet_config("client", ctx)
                 runner.start(cfg, f"cli-{spec['id']}", is_paqet=True, paqet_role="client", tunnel_port=tunnel_port)
@@ -2477,6 +2627,7 @@ def main():
     ps.add_argument("--tunnel-port", type=int, default=24444)
     ps.add_argument("--result-out", default="")
     ps.add_argument("--paqet", default="")
+    ps.add_argument("--wattun", default="", help="Path to wattun binary")
 
     pc = sub.add_parser("client")
     pc.add_argument("--launcher", required=True)
@@ -2484,6 +2635,7 @@ def main():
     pc.add_argument("--mode", choices=["full", "quick"], default="full")
     pc.add_argument("--only", default="")
     pc.add_argument("--paqet", default="")
+    pc.add_argument("--wattun", default="", help="Path to wattun binary")
     pc.add_argument("--cf-domain", default="")
     pc.add_argument("--cf-port", type=int, default=443)
     pc.add_argument("--cf-edge-ip", default="")

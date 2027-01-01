@@ -8526,7 +8526,14 @@ class FailoverDaemon:
         self.listen_port = int(self.cfg["listen_port"])
         self.mode = str(self.cfg.get("mode", "ordered"))
         self.interval = max(1.0, float(self.cfg.get("interval_sec", 3.0)))
-        self.probe_timeout = max(0.5, float(self.cfg.get("probe_timeout_sec", 2.0)))
+        self.probe_timeout = max(0.5, float(self.cfg.get("probe_timeout_sec", 2.5)))
+        self.probe_mode = str(self.cfg.get("probe_mode", "e2e")).strip().lower()
+        if self.probe_mode not in ("e2e", "echo", "tcp"):
+            self.probe_mode = "e2e"
+        raw_payload = self.cfg.get("probe_payload", "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+        self.probe_payload = raw_payload.encode("utf-8") if isinstance(raw_payload, str) else b""
+        raw_expect = str(self.cfg.get("probe_expect", "") or "")
+        self.probe_expect = raw_expect.encode("utf-8") if raw_expect else b""
         self.down_after = max(1, int(self.cfg.get("down_after", 2)))
         self.up_after = max(1, int(self.cfg.get("up_after", 2)))
         self.failback_sec = max(0.0, float(self.cfg.get("failback_sec", 15.0)))
@@ -8563,6 +8570,7 @@ class FailoverDaemon:
                 "name": self.name,
                 "listen": f"{self.listen_host}:{self.listen_port}",
                 "mode": self.mode,
+                "probe_mode": self.probe_mode,
                 "active_index": self.active_idx,
                 "active_label": self.backends[self.active_idx]["label"],
                 "total_switches": self.total_switches,
@@ -8578,6 +8586,7 @@ class FailoverDaemon:
                         "rtt_ms": b["rtt_ms"],
                         "consec_fail": b["consec_fail"],
                         "consec_ok": b["consec_ok"],
+                        "last_err": b.get("last_err", ""),
                     }
                     for b in self.backends
                 ],
@@ -8609,16 +8618,47 @@ class FailoverDaemon:
         t0 = time.monotonic()
         ok = False
         rtt = None
+        err = ""
         writer = None
         try:
-            _, writer = await asyncio.wait_for(
+            reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(b["host"], b["port"]),
                 timeout=self.probe_timeout,
             )
-            rtt = round((time.monotonic() - t0) * 1000.0, 1)
-            ok = True
-        except Exception:
-            ok = False
+            if self.probe_mode == "tcp":
+                rtt = round((time.monotonic() - t0) * 1000.0, 1)
+                ok = True
+            else:
+                if self.probe_payload:
+                    writer.write(self.probe_payload)
+                    await asyncio.wait_for(writer.drain(), timeout=self.probe_timeout)
+                try:
+                    data = await asyncio.wait_for(reader.read(256), timeout=self.probe_timeout)
+                    rtt = round((time.monotonic() - t0) * 1000.0, 1)
+                    if self.probe_mode == "echo":
+                        if data and (not self.probe_expect or self.probe_expect in data):
+                            ok = True
+                        else:
+                            err = "bad echo reply"
+                    else:
+                        # e2e mode: any data or clean remote EOF proves path carried a round-trip.
+                        # Silent DPI blackholes hang until TimeoutError.
+                        ok = True
+                except ConnectionResetError:
+                    # Remote TCP RST (e.g. Xray rejecting HTTP probe) still proves live e2e path.
+                    if self.probe_mode == "e2e":
+                        rtt = round((time.monotonic() - t0) * 1000.0, 1)
+                        ok = True
+                    else:
+                        err = "reset"
+                except asyncio.TimeoutError:
+                    err = "timeout/blackhole"
+        except asyncio.TimeoutError:
+            err = "connect timeout"
+        except ConnectionRefusedError:
+            err = "refused"
+        except OSError as exc:
+            err = f"os:{exc.errno}"
         finally:
             if writer is not None:
                 try:
@@ -8630,19 +8670,21 @@ class FailoverDaemon:
         now = time.time()
         if ok:
             b["rtt_ms"] = rtt
+            b["last_err"] = ""
             b["consec_fail"] = 0
             b["consec_ok"] += 1
             if not b["up"] and b["consec_ok"] >= self.up_after:
                 b["up"] = True
                 b["up_since"] = now
-                self._log(f"UP: {b['label']} ({rtt}ms)")
+                self._log(f"UP: {b['label']} ({rtt}ms, probe={self.probe_mode})")
         else:
             b["rtt_ms"] = None
+            b["last_err"] = err or "failed"
             b["consec_ok"] = 0
             b["consec_fail"] += 1
             if b["up"] and b["consec_fail"] >= self.down_after:
                 b["up"] = False
-                self._log(f"DOWN: {b['label']} (failed {b['consec_fail']}x)")
+                self._log(f"DOWN: {b['label']} (failed {b['consec_fail']}x, err={b['last_err']})")
 
     def _select_best(self) -> None:
         now = time.time()
@@ -8724,7 +8766,7 @@ class FailoverDaemon:
             backlog=1024,
         )
         self._log(
-            f"listening {self.listen_host}:{self.listen_port} | mode={self.mode} | "
+            f"listening {self.listen_host}:{self.listen_port} | mode={self.mode} | probe={self.probe_mode} | "
             f"backends={[b['label'] for b in self.backends]}"
         )
         probe_task = asyncio.create_task(self.probe_loop())
@@ -8749,18 +8791,19 @@ FAILOVER_PY
 
 failover_create() {
     local name="$1" listen_port="$2" backends_csv="$3"
-    local mode="${4:-ordered}" interval="${5:-3}" down_after="${6:-2}" up_after="${7:-2}" failback_sec="${8:-15}"
-    local tg_token="${9:-}" tg_chat="${10:-}"
+    local mode="${4:-ordered}" interval="${5:-5}" down_after="${6:-2}" up_after="${7:-2}" failback_sec="${8:-30}"
+    local tg_token="${9:-}" tg_chat="${10:-}" probe_mode="${11:-e2e}" probe_expect="${12:-}" probe_timeout="${13:-2.5}"
     [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$ ]] || error "Invalid failover name: ${name}"
     [[ "$listen_port" =~ ^[0-9]{1,5}$ ]] && [ "$listen_port" -ge 1 ] && [ "$listen_port" -le 65535 ] || error "Invalid listen port: ${listen_port}"
     [ "$mode" = "ordered" ] || [ "$mode" = "lowest_latency" ] || error "Mode must be ordered or lowest_latency."
+    [ "$probe_mode" = "e2e" ] || [ "$probe_mode" = "echo" ] || [ "$probe_mode" = "tcp" ] || error "probe_mode must be e2e, echo, or tcp."
     install_failover_script
     mkdir -p "$CONFIG_DIR" "$FAILOVER_STATE_DIR"
     local cfg="${CONFIG_DIR}/failover-${name}.json"
     local unit="dagger-failover-${name}.service"
     FO_NAME="$name" FO_PORT="$listen_port" FO_CSV="$backends_csv" FO_MODE="$mode" \
     FO_INT="$interval" FO_DOWN="$down_after" FO_UP="$up_after" FO_FB="$failback_sec" \
-    FO_TG_TOK="$tg_token" FO_TG_CHAT="$tg_chat" FO_CFG="$cfg" \
+    FO_TG_TOK="$tg_token" FO_TG_CHAT="$tg_chat" FO_PMODE="$probe_mode" FO_PEXP="$probe_expect" FO_PTMO="$probe_timeout" FO_CFG="$cfg" \
     python3 - <<'PY'
 import json, os, sys
 e = os.environ
@@ -8789,7 +8832,9 @@ doc = {
     "listen_port": int(e["FO_PORT"]),
     "mode": e["FO_MODE"],
     "interval_sec": float(e["FO_INT"]),
-    "probe_timeout_sec": 2.0,
+    "probe_timeout_sec": float(e.get("FO_PTMO", "2.5") or "2.5"),
+    "probe_mode": e.get("FO_PMODE", "e2e") or "e2e",
+    "probe_expect": e.get("FO_PEXP", ""),
     "down_after": int(e["FO_DOWN"]),
     "up_after": int(e["FO_UP"]),
     "failback_sec": float(e["FO_FB"]),
@@ -8829,7 +8874,7 @@ EOF
     systemctl enable --now "$unit" >/dev/null 2>&1 || error "Failed to start ${unit}."
     sleep 1
     if systemctl is-active --quiet "$unit"; then
-        ok "Failover active: ${unit} (0.0.0.0:${listen_port} | mode=${mode})"
+        ok "Failover active: ${unit} (0.0.0.0:${listen_port} | mode=${mode} | probe=${probe_mode})"
     else
         warn "Failover unit ${unit} is not active yet. Logs:"
         journalctl -u "$unit" -n 15 --no-pager
@@ -8852,14 +8897,15 @@ failover_status() {
             python3 - "$sf" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
-print(f"  Listen   : {d.get('listen')}  |  Mode: {d.get('mode')}")
+print(f"  Listen   : {d.get('listen')}  |  Mode: {d.get('mode')}  |  Probe: {d.get('probe_mode', 'tcp')}")
 print(f"  Active   : #{d.get('active_index',0)+1} {d.get('active_label')}  |  Switches: {d.get('total_switches',0)}")
 if d.get("last_switch_at"):
     print(f"  Last Sw  : {d.get('last_switch_at')} ({d.get('last_switch_reason')})")
 for b in d.get("backends", []):
     mark = "ACTIVE" if b["index"] == d.get("active_index") else ("UP" if b["up"] else "DOWN")
     rtt = f"{b['rtt_ms']}ms" if b.get("rtt_ms") is not None else "-"
-    print(f"    #{b['index']+1} {b['label']:20s} {b['addr']:18s} {mark:6s} rtt={rtt} fail={b['consec_fail']} ok={b['consec_ok']}")
+    err_s = f" err={b['last_err']}" if b.get("last_err") else ""
+    print(f"    #{b['index']+1} {b['label']:20s} {b['addr']:18s} {mark:6s} rtt={rtt:7s} fail={b['consec_fail']} ok={b['consec_ok']}{err_s}")
 PY
         else
             info "No state file yet (${sf})."
@@ -8885,7 +8931,7 @@ failover_cli() {
     case "$action" in
         list|status) failover_status "${1:-}" ;;
         create)
-            [ "$#" -ge 3 ] || error "Usage: dagger --failover create <name> <listen_port> <label=host:port,...> [ordered|lowest_latency] [interval_s] [down_after] [up_after] [failback_s] [tg_token] [tg_chat]"
+            [ "$#" -ge 3 ] || error "Usage: dagger --failover create <name> <listen_port> <label=host:port,...> [ordered|lowest_latency] [interval_s] [down_after] [up_after] [failback_s] [tg_token] [tg_chat] [e2e|echo|tcp] [expect] [timeout_s]"
             failover_create "$@"
             ;;
         remove|rm|del)
@@ -8912,21 +8958,22 @@ failover_menu() {
     ask fc "Choice" "1"
     case "$fc" in
         1)
-            local fn fp fb fm fi fd fu ff ftt ftc
+            local fn fp fb fm fi fd fu ff ftt ftc fpm
             ask fn "Failover name (e.g. main)" "main"
             ask_free_port fp "Public failover listen port (users connect here)" 2090 1 65535 normal
             info "Enter backends in priority order, comma-separated."
             info "Example: gre2073=127.0.0.1:2073,icmp2053=127.0.0.1:2053"
             ask_required fb "Backends"
             ask fm "Mode (ordered / lowest_latency)" "ordered"
-            ask fi "Probe interval seconds" "3"
+            ask fpm "Probe mode (e2e=anti-DPI / echo / tcp)" "e2e"
+            ask fi "Probe interval seconds" "5"
             ask fd "Fail count before switch (down_after)" "2"
             ask fu "Pass count before UP (up_after)" "2"
             ask ff "Failback cooldown seconds" "15"
             ask ftt "Optional Telegram bot token (blank = off)" ""
             ftc=""
             [ -n "$ftt" ] && ask ftc "Telegram chat ID" ""
-            failover_create "$fn" "$fp" "$fb" "$fm" "$fi" "$fd" "$fu" "$ff" "$ftt" "$ftc"
+            failover_create "$fn" "$fp" "$fb" "$fm" "$fi" "$fd" "$fu" "$ff" "$ftt" "$ftc" "$fpm"
             ;;
         2) failover_status ;;
         3)

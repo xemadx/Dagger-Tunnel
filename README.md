@@ -35,3 +35,11 @@ dagger
   - `runtime.tar.gz`
   - `runtime-manifest.json`
   - `SHA256SUMS`
+
+### پشتیبانی از WatTunnel v5.0.2 (گزینه `15`)
+
+گزینه **`15) wattun`** به منوی انتخاب ترنسپورت اضافه شده است و از باینری رسمی [JohnWatsoon/WatTunnel](https://github.com/JohnWatsoon/WatTunnel) (لایسنس MIT، نسخه `v5.0.2`) با بررسی چک‌سام `SHA-256` استفاده می‌کند:
+- دانلود خودکار و ایمن باینری `wattun-linux-amd64` در `/usr/local/bin/wattun` (در صورت نبودن فایل لوکال)
+- پشتیبانی از حامل‌های لایه ۳ (`ipip`، `gre`، `sit`، `xfrm-ipsec`، `icmp`) و حامل‌های پورت‌دار (`srtp-direct`، `tcp`، `wss`، `tls` و bonding دلخواه مثل `icmp+ipip`)
+- پشتیبانی از `fec: auto|off`، hot-reload لیست `ports:` و جفت‌سازی یک‌دستوره با لینک `dc-pair://`
+- نمایش وضعیت `WatTun` در بنر پنل و تشخیص کامل سرویس‌های `wattun/<carrier>` در لیست سرویس‌ها

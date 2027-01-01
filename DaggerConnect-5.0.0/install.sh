@@ -1569,6 +1569,256 @@ ask_ssl_cert() {
     esac
 }
 
+optimize_server() {
+    hr "Optimize Server (Kernel, BBR, FQ & Limits)"
+    echo ""
+    if [ "$(uname -s)" != "Linux" ]; then
+        warn "Optimizations are only supported on Linux — skipping."
+        return 0
+    fi
+
+    local sysctl_file="/etc/sysctl.d/zz-dagger-optimize.conf"
+    local legacy_file="/etc/sysctl.d/99-dagger-optimize.conf"
+    local limits_file="/etc/security/limits.d/99-dagger.conf"
+
+    step "Loading tcp_bbr kernel module..."
+    if ! modprobe tcp_bbr >/dev/null 2>&1; then
+        info "Note: could not load tcp_bbr module (may already be built-in)."
+    fi
+
+    step "Collecting listening & tunnel ports to reserve..."
+    local reserved_list=""
+    reserved_list=$(python3 - "$CONFIG_DIR" <<'PY'
+import json, os, re, subprocess, sys
+
+ports = set()
+
+def add_port(v):
+    try:
+        p = int(v)
+        if 1 <= p <= 65535:
+            ports.add(p)
+    except Exception:
+        pass
+
+# Active listening TCP/UDP ports
+for cmd in (["ss", "-H", "-tln"], ["ss", "-H", "-uln"]):
+    try:
+        out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL)
+        for line in out.splitlines():
+            cols = line.split()
+            if len(cols) >= 4:
+                local = cols[3]
+                if ":" in local:
+                    add_port(local.rsplit(":", 1)[1])
+    except Exception:
+        pass
+
+# Configured ports in CONFIG_DIR
+cfg_dir = sys.argv[1] if len(sys.argv) > 1 else "/etc/DaggerConnect"
+if os.path.isdir(cfg_dir):
+    for fn in os.listdir(cfg_dir):
+        if not fn.endswith((".json", ".yaml", ".yml")):
+            continue
+        p = os.path.join(cfg_dir, fn)
+        try:
+            txt = open(p, encoding="utf-8", errors="ignore").read()
+        except OSError:
+            continue
+        if fn.endswith(".json"):
+            try:
+                doc = json.loads(txt)
+                for m in (doc.get("maps") or []):
+                    bind = str(m.get("bind", ""))
+                    if ":" in bind:
+                        add_port(bind.rsplit(":", 1)[1])
+                for lst in (doc.get("listeners") or []):
+                    addr = str(lst.get("addr", ""))
+                    if ":" in addr:
+                        add_port(addr.rsplit(":", 1)[1])
+            except Exception:
+                pass
+        else:
+            for m in re.finditer(r'(?m)^\s*-\s*([0-9]{1,5})(?::[0-9]{1,5})?(?:/(?:tcp|udp))?\s*$', txt):
+                add_port(m.group(1))
+            for m in re.finditer(r'(?m)^listen:\s*["\x27]?:([0-9]{1,5})["\x27]?', txt):
+                add_port(m.group(1))
+
+# Keep only ports inside the ephemeral range or well-known service bands (>= 1024)
+uniq = sorted(p for p in ports if p >= 1024)
+if not uniq:
+    sys.exit(0)
+parts = []
+start = prev = uniq[0]
+for p in uniq[1:]:
+    if p == prev + 1:
+        prev = p
+    else:
+        parts.append(f"{start}-{prev}" if start != prev else str(start))
+        start = prev = p
+parts.append(f"{start}-{prev}" if start != prev else str(start))
+print(",".join(parts))
+PY
+) || reserved_list=""
+    [ -n "$reserved_list" ] && info "Reserving ports: ${reserved_list}"
+
+    local -a sysctl_rows=(
+        "net.core.rmem_max=268435456"
+        "net.core.wmem_max=268435456"
+        "net.core.rmem_default=16777216"
+        "net.core.wmem_default=16777216"
+        "net.core.optmem_max=65536"
+        "net.ipv4.tcp_rmem=4096 87380 268435456"
+        "net.ipv4.tcp_wmem=4096 65536 268435456"
+        "net.core.somaxconn=65536"
+        "net.core.netdev_max_backlog=250000"
+        "net.ipv4.tcp_max_syn_backlog=20480"
+        "net.ipv4.ip_local_port_range=32768 60999"
+        "net.ipv4.tcp_tw_reuse=1"
+        "net.ipv4.tcp_fin_timeout=15"
+        "net.ipv4.tcp_max_tw_buckets=1440000"
+        "net.ipv4.tcp_window_scaling=1"
+        "net.ipv4.tcp_fastopen=3"
+        "net.ipv4.tcp_mtu_probing=1"
+        "net.ipv4.tcp_slow_start_after_idle=0"
+        "net.ipv4.tcp_notsent_lowat=131072"
+        "net.core.default_qdisc=fq"
+        "net.ipv4.tcp_congestion_control=bbr"
+        "net.ipv4.ip_forward=1"
+    )
+    if [ -n "$reserved_list" ]; then
+        sysctl_rows+=("net.ipv4.ip_local_reserved_ports=${reserved_list}")
+    fi
+
+    step "Writing persistent settings to ${sysctl_file} ..."
+    {
+        printf '# Managed by DaggerConnect Optimize — high-throughput, low-latency tunnel tuning\n'
+        local kv k v
+        for kv in "${sysctl_rows[@]}"; do
+            k="${kv%%=*}"
+            v="${kv#*=}"
+            printf '%s = %s\n' "$k" "$v"
+        done
+    } > "$sysctl_file"
+    chmod 644 "$sysctl_file"
+    [ -f "$legacy_file" ] && rm -f "$legacy_file"
+    ok "Saved: ${sysctl_file}"
+
+    step "Applying kernel parameters live..."
+    local applied=0 total=${#sysctl_rows[@]} kv k v err
+    for kv in "${sysctl_rows[@]}"; do
+        k="${kv%%=*}"
+        v="${kv#*=}"
+        if err=$(sysctl -w "${k}=${v}" 2>&1); then
+            applied=$((applied + 1))
+        else
+            warn "not applied: ${k} = ${v} — ${err}"
+        fi
+    done
+    ok "Applied ${applied}/${total} kernel parameters live."
+    if [ "$applied" -lt "$total" ]; then
+        info "Parameters refused by the kernel usually indicate OpenVZ/LXC host restrictions."
+    fi
+
+    step "Applying fq qdisc on default interface..."
+    local def_if=""
+    def_if=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev") {print $(i+1); exit}}' || true)
+    if [ -n "$def_if" ] && command -v tc >/dev/null 2>&1; then
+        if tc qdisc replace dev "$def_if" root fq 2>/dev/null; then
+            ok "qdisc fq active on ${def_if}"
+        else
+            info "Could not replace qdisc on ${def_if} (keeping current)."
+        fi
+    fi
+
+    step "Raising file descriptor / process limits..."
+    cat > "$limits_file" <<'LIM'
+# Raised by DaggerConnect Optimize for high connection counts
+* soft nofile 1048576
+* hard nofile 1048576
+root soft nofile 1048576
+root hard nofile 1048576
+* soft nproc  1048576
+* hard nproc  1048576
+LIM
+    chmod 644 "$limits_file"
+    ok "Saved: ${limits_file}"
+
+    step "Checking for shadowing sysctl files (boot persistence)..."
+    python3 - "$sysctl_file" <<'PY'
+import os, sys
+owned = sys.argv[1]
+check_keys = {
+    "net.ipv4.tcp_congestion_control": "bbr",
+    "net.core.default_qdisc": "fq",
+    "net.ipv4.ip_local_port_range": "32768 60999",
+    "net.ipv4.tcp_notsent_lowat": "131072",
+    "net.core.rmem_max": "268435456",
+    "net.core.wmem_max": "268435456",
+}
+dirs = ["/etc/sysctl.d", "/run/sysctl.d", "/usr/local/lib/sysctl.d", "/usr/lib/sysctl.d", "/lib/sysctl.d"]
+by_name = {}
+for d in dirs:
+    if not os.path.isdir(d):
+        continue
+    for fn in os.listdir(d):
+        if fn.endswith(".conf") and fn not in by_name:
+            by_name[fn] = os.path.join(d, fn)
+files = [by_name[n] for n in sorted(by_name)] + ["/etc/sysctl.conf"]
+last = {}
+for f in files:
+    if not os.path.isfile(f):
+        continue
+    try:
+        lines = open(f, encoding="utf-8", errors="ignore").read().splitlines()
+    except OSError:
+        continue
+    for ln in lines:
+        ln = ln.strip()
+        if not ln or ln[0] in "#;":
+            continue
+        if "=" not in ln:
+            continue
+        k, v = ln.lstrip("-").split("=", 1)
+        k = k.strip().replace("/", ".")
+        v = " ".join(v.split())
+        if k in check_keys:
+            last[k] = (f, v)
+warns = 0
+for k, want in check_keys.items():
+    f, v = last.get(k, ("", ""))
+    if f and f != owned and v != want:
+        print(f"  ! SHADOW: {k} = {v!r} in {f} overrides Optimize ({want!r}) at boot")
+        warns += 1
+if warns == 0:
+    print("  + Boot persistence clean: no later sysctl file overrides Optimize.")
+PY
+
+    echo ""
+    local live_cc live_qd live_lowat live_prange live_rmem
+    live_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "?")
+    live_qd=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "?")
+    live_lowat=$(sysctl -n net.ipv4.tcp_notsent_lowat 2>/dev/null || echo "?")
+    live_prange=$(sysctl -n net.ipv4.ip_local_port_range 2>/dev/null | tr '\t' ' ' || echo "?")
+    live_rmem=$(sysctl -n net.core.rmem_max 2>/dev/null || echo "?")
+
+    ui_box_top "Optimize Summary" "$(hostname 2>/dev/null || echo server)"
+    ui_box_kv "Congestion" "${live_cc}" "$C_OK" 15
+    ui_box_kv "Qdisc" "${live_qd}${def_if:+ (${def_if})}" "$C_OK" 15
+    ui_box_kv "rmem/wmem max" "${live_rmem}" "$C_ACCENT" 15
+    ui_box_kv "notsent_lowat" "${live_lowat}" "$C_ACCENT" 15
+    ui_box_kv "Ephemeral" "${live_prange}" "$C_WHITE" 15
+    ui_box_kv "Reserved" "${reserved_list:-none}" "$C_GOLD" 15
+    ui_box_kv "Limits" "nofile/nproc 1048576" "$C_OK" 15
+    ui_box_bottom
+    echo ""
+    if [ "$live_cc" = "bbr" ]; then
+        ok "BBR congestion control is active — optimization complete!"
+    else
+        warn "BBR not active (${live_cc}) — kernel may not support it (needs Linux 4.9+)."
+    fi
+}
+
 tune_network() {
     info "This core tunes kernel buffer/queue ceilings automatically at tunnel startup."
     info "Existing sysctl files, congestion control and interface queues are preserved."
@@ -7195,7 +7445,7 @@ ui_menu_row() {
 show_menu() {
     {
         echo ""
-        ui_box_top "Command Center" "Select 0-12"
+        ui_box_top "Command Center" "Select 0-13"
         ui_menu_row "${C_ACCENT}${SYM_DIA} DEPLOY${NC}"                                        "${C_GOLD}${SYM_STAR} DIAGNOSE${NC}"
         ui_menu_row "  ${C_GOLD}[ 1]${NC} ${C_WHITE}Install Server${NC}  ${C_MUTED}(Entry)${NC}"  "  ${C_GOLD}[11]${NC} ${C_WHITE}Tunnel Tester${NC}   ${C_ACCENT}(30 protos)${NC}"
         ui_menu_row "  ${C_GOLD}[ 2]${NC} ${C_WHITE}Install Client${NC}  ${C_MUTED}(Exit)${NC}"   "${C_ACCENT2}${SYM_DIA} SYSTEM${NC}"
@@ -7205,11 +7455,11 @@ show_menu() {
         ui_menu_row "  ${C_GOLD}[ 5]${NC} ${C_WHITE}Edit Config${NC}"                             "  ${C_GOLD}[12]${NC} ${C_WHITE}Update Panel & Core${NC}"
         ui_menu_row "${C_ACCENT}${SYM_DIA} LOGS${NC}"                                          "${C_MUTED}${SYM_DIA} SESSION${NC}"
         ui_menu_row "  ${C_GOLD}[ 6]${NC} ${C_WHITE}Recent Logs${NC}     ${C_MUTED}(Last 80)${NC}" "  ${C_ERR}[ 0]${NC} ${C_MUTED}Exit Panel${NC}"
-        ui_menu_row "  ${C_GOLD}[ 7]${NC} ${C_WHITE}Live Logs${NC}       ${C_MUTED}(Follow)${NC}"  ""
+        ui_menu_row "  ${C_GOLD}[ 7]${NC} ${C_WHITE}Live Logs${NC}       ${C_MUTED}(Follow)${NC}"  "  ${C_GOLD}[13]${NC} ${C_WHITE}Optimize Server${NC} ${C_OK}(BBR/FQ)${NC}"
         ui_box_bottom
         echo ""
     }
-    ask CHOICE "Select option [0-12]" ""
+    ask CHOICE "Select option [0-13]" ""
 }
 
 run_action() {
@@ -7236,6 +7486,11 @@ if [ "${1:-}" = "--pair" ]; then
     install_client_from_pair "$2"
     exit $?
 fi
+if [ "${1:-}" = "--optimize" ]; then
+    show_branding
+    optimize_server
+    exit $?
+fi
 
 while true; do
     clear 2>/dev/null || true
@@ -7256,6 +7511,7 @@ while true; do
         10) run_action update_launcher ;;
         11) run_action linktest_menu ;;
         12) update_panel ;;
+        13) run_action optimize_server ;;
         0) echo ""; ok "Goodbye from Dagger Tunnel."; echo ""; exit 0 ;;
         *) warn "Invalid choice: ${CHOICE}" ;;
     esac

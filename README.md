@@ -49,3 +49,7 @@ dagger
 - **ادغام در اسکنر (`[11] Tunnel Tester`):** بنچمارک مستقیم 10 حامل کلیدی WatTunnel (`ipip`، `gre`، `sit`، `xfrm-ipsec`، `icmp`، `srtp-direct`، `tcp`، `tls`، `wss`، `grpc`) کنار 20 پروتکل DaggerConnect، با امکان استقرار فوری برنده و تولید لینک `dc-pair://`
 - **قابلیت‌های پیشرفته کامل:** `reverse`، `bonding` (`+`) و `bond-mode` (`balanced`/`active-backup`/`replicate`/`adaptive`)، `mtu`، `batch`، `ping-every`، `metrics`، `hdr-mask`، `tcp-mimic`، `fake-sni` + `fake-mode`، `udp-hop`، `udp-dns`، `sessions`، `conns`، `state-dir` و `limits:`
 - **قابلیت میزبانی اختصاصی:** تغییر منبع دانلود با متغیر `DAGGER_WATTUN_URL` (و لایسنس MIT)
+
+### بهینه‌سازی سرور (گزینه `13` / `dagger --optimize`)
+
+گزینه **`[13] Optimize Server (BBR/FQ)`** (برگرفته از `optimize` در `BackPack`) تنظیمات کرنل را در `/etc/sysctl.d/zz-dagger-optimize.conf` (پایدار پس از ریبوت و جلوتر از `99-sysctl.conf`) و محدودیت فایل‌ها را در `/etc/security/limits.d/99-dagger.conf` (`1048576`) اعمال می‌کند: `BBR` + `fq`، بافرهای `256MB`، `tcp_notsent_lowat=131072`، `tcp_fastopen=3`، `tcp_mtu_probing=1`، `tcp_slow_start_after_idle=0`، `ip_local_port_range=32768 60999`، رزرو خودکار پورت‌های فعال در `ip_local_reserved_ports` و تشخیص فایل‌های sysctl تداخلی.

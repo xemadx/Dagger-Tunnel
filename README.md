@@ -36,9 +36,12 @@ dagger
   - `runtime-manifest.json`
   - `SHA256SUMS`
 
+- `wattunnel-src/`: سورس کامل **Go** ابزار **WatTunnel v5.0.2** (لایسنس MIT، منبع اصلی: [JohnWatsoon/WatTunnel](https://github.com/JohnWatsoon/WatTunnel))
+- `.github/workflows/build-wattun.yml`: ورک‌فلوی GitHub Actions برای کامپایل استاتیک `wattun-linux-amd64` و `wattun-wprobe-linux-amd64` و انتشار خودکار در Releases همین مخزن (`wattun-v5.0.2`)
+
 ### پشتیبانی کامل از WatTunnel v5.0.2 (گزینه `15` + اسکنر `30 پروتکل`)
 
-گزینه **`15) wattun`** به منوی انتخاب ترنسپورت اضافه شده است و از باینری رسمی [JohnWatsoon/WatTunnel](https://github.com/JohnWatsoon/WatTunnel) (لایسنس MIT، نسخه `v5.0.2`) با بررسی چک‌سام `SHA-256` استفاده می‌کند:
+گزینه **`15) wattun`** به منوی انتخاب ترنسپورت اضافه شده است و به‌صورت پیش‌فرض باینری کامپایل‌شده از همین مخزن (`releases/download/wattun-v5.0.2/wattun-linux-amd64`) را با بررسی چک‌سام `SHA-256` دانلود و اجرا می‌کند:
 - دانلود خودکار و ایمن باینری `wattun-linux-amd64` در `/usr/local/bin/wattun` (در صورت نبودن فایل لوکال)
 - پشتیبانی از حامل‌های لایه ۳ (`ipip`، `gre`، `sit`، `xfrm-ipsec`، `icmp`) و حامل‌های پورت‌دار (`srtp-direct`، `tcp`، `wss`، `tls` و bonding دلخواه مثل `icmp+ipip`)
 - پشتیبانی از `fec: auto|off`، hot-reload لیست `ports:` و جفت‌سازی یک‌دستوره با لینک `dc-pair://`

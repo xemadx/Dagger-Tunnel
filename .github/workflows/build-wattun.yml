@@ -1,0 +1,64 @@
+name: Build WatTunnel
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'wattunnel-src/**'
+      - '.github/workflows/build-wattun.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: wattunnel-src/go.mod
+          cache-dependency-path: wattunnel-src/go.sum
+
+      - name: Build static Linux amd64 binaries
+        working-directory: wattunnel-src
+        run: |
+          chmod +x build.sh
+          sh build.sh amd64
+          VER=$(sed -n 's/^const Version = "\([0-9A-Za-z.+-]*\)".*/\1/p' wat/version.go)
+          echo "WAT_TAG=wattun-v${VER}" >> "$GITHUB_ENV"
+          echo "WAT_VER=${VER}" >> "$GITHUB_ENV"
+          ls -la dist/
+          cat dist/SHA256SUMS
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wattun-linux-amd64
+          path: |
+            wattunnel-src/dist/wattun-linux-amd64
+            wattunnel-src/dist/wattun-linux-amd64.sha256
+            wattunnel-src/dist/wattun-wprobe-linux-amd64
+            wattunnel-src/dist/wattun-wprobe-linux-amd64.sha256
+            wattunnel-src/dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.WAT_TAG }}
+          name: WatTunnel v${{ env.WAT_VER }} (built from wattunnel-src)
+          body: |
+            Static Linux `amd64` build of **WatTunnel v${{ env.WAT_VER }}** compiled directly from `wattunnel-src/` inside this repository (MIT License — upstream: `JohnWatsoon/WatTunnel`).
+
+            Verify checksum with `sha256sum -c wattun-linux-amd64.sha256`.
+          files: |
+            wattunnel-src/dist/wattun-linux-amd64
+            wattunnel-src/dist/wattun-linux-amd64.sha256
+            wattunnel-src/dist/wattun-wprobe-linux-amd64
+            wattunnel-src/dist/wattun-wprobe-linux-amd64.sha256
+            wattunnel-src/dist/SHA256SUMS
+          make_latest: "true"

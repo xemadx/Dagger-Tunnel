@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<title>{{TITLE}}</title>
+<link rel="stylesheet" href="app.css">
+<link rel="modulepreload" href="app.js">
+<link rel="modulepreload" href="ui.js">
+<link rel="modulepreload" href="matrix.js">
+<link rel="modulepreload" href="store.js">
+<link rel="modulepreload" href="charts.js">
+<link rel="modulepreload" href="plot.js">
+<link rel="modulepreload" href="carriers.js">
+<link rel="modulepreload" href="hosts.js">
+<link rel="modulepreload" href="jobs.js">
+<link rel="modulepreload" href="live.js">
+<link rel="modulepreload" href="tunnels.js">
+<link rel="modulepreload" href="wizard.js">
+<link rel="modulepreload" href="overview.js">
+<link rel="modulepreload" href="servers.js">
+<link rel="modulepreload" href="traffic.js">
+<link rel="modulepreload" href="activity.js">
+<link rel="modulepreload" href="settings.js">
+<link rel="modulepreload" href="map.js">
+<link rel="modulepreload" href="geo.js">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+
+<section id="login" class="view" hidden aria-label="Sign in">
+  <div class="frame">
+    <div class="lg-art">
+      <canvas id="globe" aria-hidden="true"></canvas>
+      <div class="lg-meta"><div class="mk" aria-hidden="true"></div><span class="host" data-title></span></div>
+      <div class="lg-foot"><span class="lab">private</span><span class="lab" id="clock">--:--:-- UTC</span></div>
+    </div>
+    <div class="lg-side">
+      <div class="lg-card">
+        <div class="lg-top"><div class="prog" aria-hidden="true"><i class="on"></i><i id="p2"></i></div><span class="lab">TLS</span></div>
+        <div class="lg-body">
+          <form id="f1" class="step" novalidate>
+            <h1 class="lg-h">Sign in</h1>
+            <p class="lg-p">The panel for this server and the servers paired with it.</p>
+            <div class="fld"><label for="user">Username</label><input id="user" name="user" autocomplete="username" autocapitalize="none" spellcheck="false"></div>
+            <div class="fld"><label for="pass">Password</label><input id="pass" name="pass" type="password" autocomplete="current-password"></div>
+            <div class="err" id="e1" role="alert"></div>
+            <div class="lg-row">
+              <span class="lab">5 tries, then a 15 min wait</span>
+              <button class="go" type="submit" aria-label="Continue"><svg viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+            </div>
+          </form>
+          <form id="f2" class="step" hidden novalidate>
+            <h2 class="lg-h">Two-step code</h2>
+            <p class="lg-p" id="f2p">Enter the 6 digits from your authenticator app.</p>
+            <div class="otp" role="group" aria-label="6-digit code"></div>
+            <div class="fld" id="recWrap" hidden><label for="rec">Recovery code</label><input id="rec" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+            <div class="err" id="e2" role="alert"></div>
+            <button class="txt" type="button" id="useRec">Use a recovery code instead</button>
+            <div class="lg-row">
+              <button class="txt" type="button" id="back">← Back</button>
+              <button class="go" type="submit" aria-label="Verify and open the panel"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></svg></button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<div class="app" id="app" hidden>
+  <aside class="side" id="side" aria-label="Panel"></aside>
+  <main class="main" id="main"></main>
+  <nav class="bot" id="bot" aria-label="Pages"></nav>
+</div>
+<div id="toast" aria-live="polite"></div>
+</body>
+</html>

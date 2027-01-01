@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_RAW_BASE="${DAGGER_REPO_BASE:-https://raw.githubusercontent.com/xemadx/DaggerConnect-5.0.0/main/DaggerConnect-5.0.0}"
+REPO_RAW_BASE="${DAGGER_REPO_BASE:-https://raw.githubusercontent.com/xemadx/Dagger-Tunnel/main/DaggerConnect-5.0.0}"
 INSTALL_DIR="${DAGGER_BUNDLE_DIR:-/opt/DaggerConnect-5.0.0}"
 FILES=(
     "install.sh"
@@ -63,7 +63,7 @@ main() {
         fail "Linux x86_64 (amd64) is required."
     fi
     if [ "${EUID:-$(id -u)}" -ne 0 ]; then
-        fail "Run as root: sudo bash <(curl -fsSL https://raw.githubusercontent.com/xemadx/DaggerConnect-5.0.0/main/setup.sh)"
+        fail "Run as root: sudo bash <(curl -fsSL https://raw.githubusercontent.com/xemadx/Dagger-Tunnel/main/setup.sh)"
     fi
 
     ensure_downloader

@@ -7,13 +7,13 @@
 با دسترسی `root` یکی از دستورات زیر را اجرا کنید:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/xemadx/DaggerConnect-5.0.0/main/setup.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/xemadx/Dagger-Tunnel/main/setup.sh)
 ```
 
 یا اگر با `sudo` اجرا می‌کنید:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/xemadx/DaggerConnect-5.0.0/main/setup.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/xemadx/Dagger-Tunnel/main/setup.sh | sudo bash
 ```
 
 اسکریپت `setup.sh` فایل‌های بسته را در مسیر `/opt/DaggerConnect-5.0.0` دانلود کرده، صحت‌سنجی `SHA256SUMS` را انجام می‌دهد، دستور `dagger` را در `/usr/local/bin/dagger` می‌سازد و منوی نصب `install.sh` را اجرا می‌کند.

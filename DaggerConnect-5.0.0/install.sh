@@ -117,16 +117,16 @@ fi
 LAUNCHER="/usr/local/bin/DaggerLauncher"
 PAQET_BIN="/usr/local/bin/quantom-paqet-x"
 OFFLINE_PAQET_SHA256="edb5d928443b3d47e5c7c86ae394dbac117826e7ddb7c27355fbd2cdd9ee1791"
-PAQET_RAW_URL="${DAGGER_REPO_BASE:-https://raw.githubusercontent.com/xemadx/DaggerConnect-5.0.0/main/DaggerConnect-5.0.0}/quantom-paqet-x"
+PAQET_RAW_URL="${DAGGER_REPO_BASE:-https://raw.githubusercontent.com/xemadx/Dagger-Tunnel/main/DaggerConnect-5.0.0}/quantom-paqet-x"
 WATTUN_BIN="/usr/local/bin/wattun"
 WATTUN_VERSION="v5.0.2"
 WATTUN_SHA256="cd842926f8e80e8f1bfac289fc870d6a3bc850d5e53a5af3a127f4a3482aeb34"
-WATTUN_DOWNLOAD_URL="${DAGGER_WATTUN_URL:-https://github.com/xemadx/DaggerConnect-5.0.0/releases/download/wattun-v5.0.2/wattun-linux-amd64}"
+WATTUN_DOWNLOAD_URL="${DAGGER_WATTUN_URL:-https://github.com/xemadx/Dagger-Tunnel/releases/download/wattun-v5.0.2/wattun-linux-amd64}"
 GOST_BIN="/usr/local/bin/gost"
 GOST_VERSION="v3.3.3"
 GOST_SHA256="f4c1255dc892a7014c0ad6e5f1c3573108f7bea4403f04f21873406ab58aa666"
 GOST_DOWNLOAD_URL="${DAGGER_GOST_URL:-https://github.com/go-gost/gost/releases/download/v3.3.3/gost_3.3.3_linux_amd64.tar.gz}"
-SETUP_SCRIPT_URL="${DAGGER_SETUP_URL:-https://raw.githubusercontent.com/xemadx/DaggerConnect-5.0.0/main/setup.sh}"
+SETUP_SCRIPT_URL="${DAGGER_SETUP_URL:-https://raw.githubusercontent.com/xemadx/Dagger-Tunnel/main/setup.sh}"
 TRANSPORT_MIN_VERSION="v5.0.0"
 LAUNCHER_LATEST_URL="https://github.com/itsFLoKi/daggerConnect/releases/latest/download/DaggerLauncher"
 CONFIG_DIR="${CONFIG_DIR:-/etc/DaggerConnect}"
@@ -5407,7 +5407,7 @@ EOF
         cat > "$SERVICE_FILE" << EOF
 [Unit]
 Description=Dagger Tunnel (${SERVICE_NAME}) - quantom-paqet-x
-Documentation=https://github.com/hanselime/paqet https://github.com/xemadx/DaggerConnect-5.0.0
+Documentation=https://github.com/hanselime/paqet https://github.com/xemadx/Dagger-Tunnel
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=0
@@ -5439,7 +5439,7 @@ EOF
         cat > "$SERVICE_FILE" << EOF
 [Unit]
 Description=Dagger Tunnel (${SERVICE_NAME}) - WatTunnel (${WATTUN_CARRIER})
-Documentation=https://github.com/JohnWatsoon/WatTunnel https://github.com/xemadx/DaggerConnect-5.0.0
+Documentation=https://github.com/JohnWatsoon/WatTunnel https://github.com/xemadx/Dagger-Tunnel
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=0
@@ -5468,7 +5468,7 @@ EOF
         cat > "$SERVICE_FILE" << EOF
 [Unit]
 Description=Dagger Tunnel (${SERVICE_NAME}) - GOST (${GOST_TRANSPORT})
-Documentation=https://github.com/go-gost/gost https://github.com/xemadx/DaggerConnect-5.0.0
+Documentation=https://github.com/go-gost/gost https://github.com/xemadx/Dagger-Tunnel
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=0
@@ -5523,7 +5523,7 @@ PY
     cat > "$SERVICE_FILE" << EOF
 [Unit]
 Description=Dagger Tunnel (${SERVICE_NAME})
-Documentation=https://github.com/xemadx/DaggerConnect-5.0.0
+Documentation=https://github.com/xemadx/Dagger-Tunnel
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=0
@@ -7751,7 +7751,7 @@ print_pair_command() {
     printf '  %s# If dagger is already installed on the other server:%s\n' "$C_OK" "$NC"
     printf '  %sdagger --pair \x27%s\x27%s\n\n' "$C_WHITE" "$pair_link" "$NC"
     printf '  %s# Or on a fresh server (installs + configures in one step):%s\n' "$C_OK" "$NC"
-    printf '  %sbash <(curl -fsSL https://raw.githubusercontent.com/xemadx/DaggerConnect-5.0.0/main/setup.sh) --pair \x27%s\x27%s\n' "$C_WHITE" "$pair_link" "$NC"
+    printf '  %sbash <(curl -fsSL https://raw.githubusercontent.com/xemadx/Dagger-Tunnel/main/setup.sh) --pair \x27%s\x27%s\n' "$C_WHITE" "$pair_link" "$NC"
     ui_accent_bar
     echo ""
 }
@@ -8851,7 +8851,7 @@ PY
     cat > "${SYSTEMD_DIR}/${unit}" << EOF
 [Unit]
 Description=Dagger Tunnel Failover Watchdog (${name})
-Documentation=https://github.com/xemadx/DaggerConnect-5.0.0
+Documentation=https://github.com/xemadx/Dagger-Tunnel
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=0

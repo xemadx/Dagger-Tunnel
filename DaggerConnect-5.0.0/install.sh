@@ -4809,6 +4809,18 @@ install_server() {
     if [ "$TRANSPORT" = "wattun" ]; then
         info "Exit Peer : ${WATTUN_PEER_IP}$(wattun_carrier_needs_port "$WATTUN_CARRIER" && echo ":${PORT}" || echo " (raw ${WATTUN_CARRIER})")"
         info "Carrier   : ${WATTUN_CARRIER} | FEC: ${WATTUN_FEC}${WATTUN_SNI:+ | SNI: ${WATTUN_SNI}}"
+        local _wt_log="" _wt_i
+        for _wt_i in 1 2 3 4 5; do
+            _wt_log=$(journalctl -u "$SERVICE_NAME" -n 30 --no-pager 2>/dev/null || true)
+            if printf '%s' "$_wt_log" | grep -qE 'scepter: channel up|srtt=[1-9]'; then
+                ok "Verified live WatTunnel packet exchange (${SERVICE_NAME})."
+                break
+            elif printf '%s' "$_wt_log" | grep -q 'no reply from the server'; then
+                warn "No reply from Exit server yet — carrier/DPI/key/firewall may be blocking replies!"
+                break
+            fi
+            sleep 1
+        done
     fi
     if [ "$TRANSPORT" = "quantom-paqet-x" ]; then
         info "Peer      : ${PAQET_PEER_IP}:${PORT}"

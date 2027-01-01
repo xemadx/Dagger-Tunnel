@@ -1212,7 +1212,7 @@ class CoreRunner:
             return ""
         err_lines = [
             ln for ln in lines
-            if any(k in ln for k in ("[FATAL]", "[ERROR]", "failed to", "encountered an error", "validation failed"))
+            if any(k in ln for k in ("[FATAL]", "[ERROR]", "failed to", "encountered an error", "validation failed", "no reply from the server", "unknown key", "bind:", "permission denied", "address already in use"))
         ]
         chosen = err_lines[-1] if err_lines else lines[-1]
         chosen = re.sub(r"^\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\s+", "", chosen)
@@ -1520,7 +1520,42 @@ def probe_tunnel_from_server(targets, connect_timeout, ping_count, stream_secs, 
     total_up = sum(up_bytes)
     up_mbps = round((total_up * 8.0) / (t_up * 1_000_000.0), 2)
 
-    ok = total_down > 0 and total_up > 0
+    # 5. Post-burst liveness check: catch stateful DPI that kills/blackholes a flow after bulk payload.
+    min_sustained_bytes = 65536
+    sustained_ok = total_down >= min_sustained_bytes and total_up >= min_sustained_bytes
+    post_ok = False
+    if sustained_ok:
+        ps = None
+        pf = None
+        try:
+            ps = socket.create_connection((host, port), timeout=3.0)
+            ps.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            ps.settimeout(3.0)
+            pf = ps.makefile("rwb", buffering=0)
+            pf.write(b"HELLO\n")
+            if b"DAGGER_OK" in pf.readline(64):
+                pongs = 0
+                for seq in range(2):
+                    pf.write(f"PING post-{seq}\n".encode("ascii"))
+                    if pf.readline(64).startswith(b"PONG"):
+                        pongs += 1
+                post_ok = pongs == 2
+        except Exception:
+            post_ok = False
+        finally:
+            try:
+                if pf is not None:
+                    pf.close()
+            except Exception:
+                pass
+            try:
+                if ps is not None:
+                    ps.close()
+            except Exception:
+                pass
+
+    stream_err_total = sum(down_errs) + sum(up_errs)
+    ok = sustained_ok and post_ok and stream_err_total < (streams * 2)
     res = {
         "ok": ok,
         "connect_ms": connect_ms,
@@ -1531,15 +1566,26 @@ def probe_tunnel_from_server(targets, connect_timeout, ping_count, stream_secs, 
         "loss_pct": loss_pct,
         "down_mbps": down_mbps,
         "up_mbps": up_mbps,
-        "stream_errs": sum(down_errs) + sum(up_errs),
+        "down_bytes": total_down,
+        "up_bytes": total_up,
+        "post_ok": post_ok,
+        "stream_errs": stream_err_total,
     }
     if not ok:
         if total_down == 0 and total_up == 0:
             res["error"] = "no tunnel throughput (0 bytes received)"
         elif total_down == 0:
             res["error"] = "download stalled (0 bytes received)"
-        else:
+        elif total_up == 0:
             res["error"] = "upload stalled (0 bytes confirmed by peer)"
+        elif total_down < min_sustained_bytes:
+            res["error"] = f"download DPI stall ({total_down}B < {min_sustained_bytes}B)"
+        elif total_up < min_sustained_bytes:
+            res["error"] = f"upload DPI stall ({total_up}B < {min_sustained_bytes}B)"
+        elif not post_ok:
+            res["error"] = "post-burst liveness failed (DPI blackhole/stall)"
+        else:
+            res["error"] = f"excessive stream errors ({stream_err_total})"
     return res
 
 

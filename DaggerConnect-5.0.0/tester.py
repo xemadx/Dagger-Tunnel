@@ -514,6 +514,125 @@ def build_wattun_config(role, spec, ctx):
     return "\n".join(lines) + "\n"
 
 
+
+def resolve_gost_binary(cli_arg=""):
+    candidates = [
+        cli_arg,
+        "/usr/local/bin/gost",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "gost"),
+        shutil.which("gost") or "",
+    ]
+    for c in candidates:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return ""
+
+
+def build_gost_config(role, spec, ctx):
+    """Build GOST v3 YAML config for forward or reverse relay tunnel."""
+    tr = spec.get("gost_transport", "h2")
+    rev = bool(spec.get("gost_reverse", False))
+    psk = ctx["psk"]
+    tport = int(ctx.get("tunnel_port", 24444))
+    is_tls = tr not in ("h2c", "ws")
+
+    def tls_block():
+        if not is_tls:
+            return []
+        return ["              tls:", "                secure: false"]
+
+    if role == "server":
+        if rev:
+            lines = [
+                "services:",
+                "  - name: dc-test-gost-relay-rev",
+                f'    addr: ":{tport}"',
+                "    handler:",
+                "      type: relay",
+                "      auth:",
+                "        username: dagger",
+                f"        password: {json.dumps(psk)}",
+                "      metadata:",
+                "        bind: true",
+                "    listener:",
+                f"      type: {tr}",
+            ]
+        else:
+            lines = [
+                "services:",
+                "  - name: dc-test-gost-fwd",
+                f'    addr: "127.0.0.1:{int(ctx["map_bind"])}"',
+                "    handler:",
+                "      type: tcp",
+                "      chain: dc-chain",
+                "    listener:",
+                "      type: tcp",
+                "    forwarder:",
+                "      nodes:",
+                "        - name: echo",
+                f'          addr: "127.0.0.1:{int(ctx["map_target"])}"',
+                "chains:",
+                "  - name: dc-chain",
+                "    hops:",
+                "      - name: hop-exit",
+                "        nodes:",
+                "          - name: exit",
+                f'            addr: "{ctx["client_ip"]}:{tport}"',
+                "            connector:",
+                "              type: relay",
+                "              auth:",
+                "                username: dagger",
+                f"                password: {json.dumps(psk)}",
+                "            dialer:",
+                f"              type: {tr}",
+            ] + tls_block()
+    else:
+        if rev:
+            lines = [
+                "services:",
+                "  - name: dc-test-gost-rfwd",
+                f'    addr: "127.0.0.1:{int(ctx["map_bind"])}"',
+                "    handler:",
+                "      type: rtcp",
+                "      chain: dc-chain",
+                "    listener:",
+                "      type: rtcp",
+                "      chain: dc-chain",
+                "    forwarder:",
+                "      nodes:",
+                "        - name: echo",
+                f'          addr: "127.0.0.1:{int(ctx["map_target"])}"',
+                "chains:",
+                "  - name: dc-chain",
+                "    hops:",
+                "      - name: hop-entry",
+                "        nodes:",
+                "          - name: entry",
+                f'            addr: "{ctx["server_ip"]}:{tport}"',
+                "            connector:",
+                "              type: relay",
+                "              auth:",
+                "                username: dagger",
+                f"                password: {json.dumps(psk)}",
+                "            dialer:",
+                f"              type: {tr}",
+            ] + tls_block()
+        else:
+            lines = [
+                "services:",
+                "  - name: dc-test-gost-relay",
+                f'    addr: ":{tport}"',
+                "    handler:",
+                "      type: relay",
+                "      auth:",
+                "        username: dagger",
+                f"        password: {json.dumps(psk)}",
+                "    listener:",
+                f"      type: {tr}",
+            ]
+    return "\n".join(lines) + "\n"
+
+
 def resolve_paqet_binary(cli_arg=""):
     cands = []
     if cli_arg:
@@ -1117,10 +1236,11 @@ def resolve_server_public_ip(ip_arg, fallback_ip):
 
 
 class CoreRunner:
-    def __init__(self, launcher, workdir, extra_env=None, paqet_bin="", wattun_bin=""):
+    def __init__(self, launcher, workdir, extra_env=None, paqet_bin="", wattun_bin="", gost_bin=""):
         self.launcher = launcher
         self.paqet_bin = paqet_bin
         self.wattun_bin = wattun_bin
+        self.gost_bin = gost_bin
         self.workdir = workdir
         self.extra_env = dict(extra_env or {})
         self.proc = None
@@ -1128,14 +1248,20 @@ class CoreRunner:
         self._iptables_undo = []
         self._tun_name = ""
 
-    def start(self, config_doc, tag, extra_env=None, is_paqet=False, paqet_role="", tunnel_port=0, peer_ip="", is_wattun=False):
+    def start(self, config_doc, tag, extra_env=None, is_paqet=False, paqet_role="", tunnel_port=0, peer_ip="", is_wattun=False, is_gost=False):
         self.stop()
         self.log_path = os.path.join(self.workdir, f"{tag}.log")
         self._tun_name = ""
         if isinstance(config_doc, dict) and isinstance(config_doc.get("tun"), dict):
             self._tun_name = str(config_doc["tun"].get("name") or "").strip()
         env = os.environ.copy()
-        if is_wattun:
+        if is_gost:
+            cfg_path = os.path.join(self.workdir, f"{tag}.yaml")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                f.write(config_doc)
+            os.chmod(cfg_path, 0o600)
+            cmd = [self.gost_bin, "-C", cfg_path]
+        elif is_wattun:
             cfg_path = os.path.join(self.workdir, f"{tag}.yaml")
             with open(cfg_path, "w", encoding="utf-8") as f:
                 f.write(config_doc if isinstance(config_doc, str) else "\n".join(dump_simple_yaml(config_doc)) + "\n")
@@ -1817,7 +1943,8 @@ def run_server_mode(args):
     server_pub_ip = resolve_server_public_ip(args.ip, server_local_ip)
     paqet_bin = resolve_paqet_binary(getattr(args, "paqet", ""))
     wattun_bin = resolve_wattun_binary(getattr(args, "wattun", ""))
-    runner = CoreRunner(args.launcher, workdir, extra_env={"DC_SERVER_PUBLIC_IP": server_pub_ip}, paqet_bin=paqet_bin, wattun_bin=wattun_bin)
+    gost_bin = resolve_gost_binary(getattr(args, "gost", ""))
+    runner = CoreRunner(args.launcher, workdir, extra_env={"DC_SERVER_PUBLIC_IP": server_pub_ip}, paqet_bin=paqet_bin, wattun_bin=wattun_bin, gost_bin=gost_bin)
     srv_ip6 = detect_global_ipv6()
     psk = secrets.token_hex(32)
     token = secrets.token_hex(12)
@@ -1922,6 +2049,10 @@ def run_server_mode(args):
                     state["server_local_ip"] = srv_local
                     if spec.get("cf"):
                         state["cf_cfg"] = spec["cf"]
+                    if spec["transport"] == "gost":
+                        if not gost_bin:
+                            cprint(f"  [{data.get('idx', '?')}/{data.get('total', '?')}] Server skipping {spec['label']} (gost binary missing)")
+                            return self._reply(200, {"ok": False, "skipped": True, "reason": "gost binary missing on server"})
                     if spec["transport"] == "wattun":
                         if not wattun_bin:
                             cprint(f"  [{data.get('idx', '?')}/{data.get('total', '?')}] Server skipping {spec['label']} (wattun binary missing)")
@@ -1956,7 +2087,11 @@ def run_server_mode(args):
                         "srv_tun_name": srv_tun_name,
                         "cli_tun_name": cli_tun_name,
                     }
-                    if spec["transport"] == "wattun":
+                    if spec["transport"] == "gost":
+                        g_cfg = build_gost_config("server", spec, ctx)
+                        cprint(f"  [{data.get('idx', '?')}/{data.get('total', '?')}] Server starting: {BOLD}{spec['label']}{NC} ...", end="")
+                        runner.start(g_cfg, f"srv-{spec['id']}", is_gost=True)
+                    elif spec["transport"] == "wattun":
                         wt_cfg = build_wattun_config("server", spec, ctx)
                         cprint(f"  [{data.get('idx', '?')}/{data.get('total', '?')}] Server starting: {BOLD}{spec['label']}{NC} ...", end="")
                         runner.start(wt_cfg, f"srv-{spec['id']}", is_wattun=True)
@@ -2159,6 +2294,12 @@ def build_test_suite(has_ipv6, cf_cfg=None):
         {"id": "wattun-tls", "label": "wattun / tls", "transport": "wattun", "wattun_carrier": "tls", "wattun_fec": "auto"},
         {"id": "wattun-wss", "label": "wattun / wss", "transport": "wattun", "wattun_carrier": "wss", "wattun_fec": "auto"},
         {"id": "wattun-grpc", "label": "wattun / grpc", "transport": "wattun", "wattun_carrier": "grpc", "wattun_fec": "auto"},
+        {"id": "gost-h2", "label": "gost / h2", "transport": "gost", "gost_transport": "h2"},
+        {"id": "gost-mtls", "label": "gost / mtls", "transport": "gost", "gost_transport": "mtls"},
+        {"id": "gost-tls", "label": "gost / tls", "transport": "gost", "gost_transport": "tls"},
+        {"id": "gost-wss", "label": "gost / wss", "transport": "gost", "gost_transport": "wss"},
+        {"id": "gost-grpc", "label": "gost / grpc", "transport": "gost", "gost_transport": "grpc"},
+        {"id": "gost-rev-h2", "label": "gost-rev / h2", "transport": "gost", "gost_transport": "h2", "gost_reverse": True},
     ]
     if has_ipv6:
         suite.append({"id": "dc6", "label": "dc6 (IPv6)", "transport": "dc6"})
@@ -2229,6 +2370,8 @@ def pick_protocols_tui(include_cf=False, test_mode="full"):
             return "KCP/pcap"
         if tr == "wattun":
             return "WatTun L3" if not wattun_needs_port(spec.get("wattun_carrier", "ipip")) else "WatTun"
+        if tr == "gost":
+            return "GOST rev" if spec.get("gost_reverse") else "GOST"
         if tr == "dc6":
             return "IPv6"
         if tr in ("wss", "https", "xhttps"):
@@ -2498,6 +2641,7 @@ def run_client_mode(args):
 
     paqet_bin = resolve_paqet_binary(getattr(args, "paqet", ""))
     wattun_bin = resolve_wattun_binary(getattr(args, "wattun", ""))
+    gost_bin = resolve_gost_binary(getattr(args, "gost", ""))
     suite = build_test_suite(has_ipv6, cf_cfg)
     only_raw = getattr(args, "only", "")
     if only_raw:
@@ -2512,7 +2656,7 @@ def run_client_mode(args):
     total = len(suite)
     workdir = tempfile.mkdtemp(prefix="dc-test-cli-")
     os.chmod(workdir, 0o700)
-    runner = CoreRunner(args.launcher, workdir, paqet_bin=paqet_bin, wattun_bin=wattun_bin)
+    runner = CoreRunner(args.launcher, workdir, paqet_bin=paqet_bin, wattun_bin=wattun_bin, gost_bin=gost_bin)
     cert, key = generate_self_signed_cert(workdir, args.cf_domain or "daggerconnect.local")
 
     echo_port = pick_free_tcp_port()
@@ -2533,6 +2677,11 @@ def run_client_mode(args):
                 results.append({"label": label, "skipped": True, "reason": "openssl missing on client"})
                 continue
             paqet_net = None
+            if spec["transport"] == "gost":
+                if not gost_bin:
+                    cprint(f"  [{idx:2d}/{total}] {label:<18} -> {YELLOW}SKIP{NC} (gost binary missing on client)")
+                    results.append({"label": label, "skipped": True, "reason": "gost binary missing on client"})
+                    continue
             if spec["transport"] == "wattun":
                 if not wattun_bin:
                     cprint(f"  [{idx:2d}/{total}] {label:<18} -> {YELLOW}SKIP{NC} (wattun binary missing on client)")
@@ -2599,7 +2748,12 @@ def run_client_mode(args):
                 "tun_ra": srv_resp.get("tun_ra", "10.255.254.2"),
                 "cli_tun_name": srv_resp.get("cli_tun_name", "dctst0"),
             }
-            if spec["transport"] == "wattun":
+            if spec["transport"] == "gost":
+                ctx["map_bind"] = srv_resp.get("map_bind", echo_port)
+                ctx["map_target"] = echo_port
+                g_cfg = build_gost_config("client", spec, ctx)
+                runner.start(g_cfg, f"cli-{spec['id']}", is_gost=True)
+            elif spec["transport"] == "wattun":
                 ctx["map_target"] = echo_port
                 wt_cfg = build_wattun_config("client", spec, ctx)
                 runner.start(wt_cfg, f"cli-{spec['id']}", is_wattun=True)
@@ -2692,6 +2846,7 @@ def main():
     ps.add_argument("--result-out", default="")
     ps.add_argument("--paqet", default="")
     ps.add_argument("--wattun", default="", help="Path to wattun binary")
+    ps.add_argument("--gost", default="", help="Path to gost binary")
 
     pc = sub.add_parser("client")
     pc.add_argument("--launcher", required=True)
@@ -2700,6 +2855,7 @@ def main():
     pc.add_argument("--only", default="")
     pc.add_argument("--paqet", default="")
     pc.add_argument("--wattun", default="", help="Path to wattun binary")
+    pc.add_argument("--gost", default="", help="Path to gost binary")
     pc.add_argument("--cf-domain", default="")
     pc.add_argument("--cf-port", type=int, default=443)
     pc.add_argument("--cf-edge-ip", default="")

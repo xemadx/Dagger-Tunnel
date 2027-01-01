@@ -122,6 +122,10 @@ WATTUN_BIN="/usr/local/bin/wattun"
 WATTUN_VERSION="v5.0.2"
 WATTUN_SHA256="cd842926f8e80e8f1bfac289fc870d6a3bc850d5e53a5af3a127f4a3482aeb34"
 WATTUN_DOWNLOAD_URL="${DAGGER_WATTUN_URL:-https://github.com/xemadx/DaggerConnect-5.0.0/releases/download/wattun-v5.0.2/wattun-linux-amd64}"
+GOST_BIN="/usr/local/bin/gost"
+GOST_VERSION="v3.3.3"
+GOST_SHA256="f4c1255dc892a7014c0ad6e5f1c3573108f7bea4403f04f21873406ab58aa666"
+GOST_DOWNLOAD_URL="${DAGGER_GOST_URL:-https://github.com/go-gost/gost/releases/download/v3.3.3/gost_3.3.3_linux_amd64.tar.gz}"
 SETUP_SCRIPT_URL="${DAGGER_SETUP_URL:-https://raw.githubusercontent.com/xemadx/DaggerConnect-5.0.0/main/setup.sh}"
 TRANSPORT_MIN_VERSION="v5.0.0"
 LAUNCHER_LATEST_URL="https://github.com/itsFLoKi/daggerConnect/releases/latest/download/DaggerLauncher"
@@ -185,6 +189,13 @@ WATTUN_SESSIONS=""
 WATTUN_CONNS=""
 WATTUN_STATE_DIR=""
 WATTUN_LIMITS=""
+GOST_TRANSPORT="h2"
+GOST_REVERSE="false"
+GOST_UDP="false"
+GOST_PEER_IP=""
+GOST_SNI=""
+GOST_ALLOW_PORTS=""
+GOST_PORT_SPECS=""
 
 _UI_W=76
 _UI_SPACES=""
@@ -1032,7 +1043,7 @@ ask_server_public_ip() {
 ask_transport() {
     echo ""
     QM_PROFILE=""
-    ui_box_top "Select Transport Protocol" "1-15 or name"
+    ui_box_top "Select Transport Protocol" "1-16 or name"
     ui_box_line "${C_ACCENT}Standard & Web / TLS${NC}"
     ui_box_line "  ${C_GOLD} 1)${NC} ${C_WHITE}tcp${NC}            ${C_MUTED}Direct raw TCP${NC}       ${C_GOLD} 2)${NC} ${C_WHITE}ws${NC}      ${C_MUTED}WebSocket${NC}"
     ui_box_line "  ${C_GOLD} 3)${NC} ${C_WHITE}wss${NC}            ${C_MUTED}WebSocket + TLS${NC}      ${C_GOLD} 4)${NC} ${C_WHITE}http${NC}    ${C_MUTED}HTTP mask${NC}"
@@ -1044,6 +1055,7 @@ ask_transport() {
     ui_box_line "  ${C_GOLD}12)${NC} ${C_WHITE}quantum-gaming${NC} ${C_MUTED}Low-latency gaming${NC}   ${C_GOLD}13)${NC} ${C_WHITE}nova${NC}    ${C_MUTED}Fast stream${NC}"
     ui_box_line "  ${C_GOLD}14)${NC} ${C_WHITE}quantom-paqet-x${NC} ${C_MUTED}Raw KCP/Pcap packet tunnel${NC}"
     ui_box_line "  ${C_GOLD}15)${NC} ${C_WHITE}wattun${NC}          ${C_MUTED}WatTunnel v5.0.2 (IPIP/GRE/SIT/ICMP+FEC)${NC}"
+    ui_box_line "  ${C_GOLD}16)${NC} ${C_WHITE}gost${NC}            ${C_MUTED}GOST v3.3.3 (H2/mTLS/WSS/gRPC+Reverse)${NC}"
     ui_box_sep
     ui_box_line "${C_OK}Layer-3 & IPv6${NC}"
     ui_box_line "  ${C_GOLD} 8)${NC} ${C_WHITE}tun${NC}            ${C_MUTED}L3 TUN (IPX/DCPI)${NC}    ${C_GOLD}11)${NC} ${C_WHITE}dc6${NC}     ${C_MUTED}IPv6 tunnel${NC}"
@@ -1076,7 +1088,11 @@ ask_transport() {
                 TRANSPORT="wattun"
                 info "WatTunnel (${WATTUN_VERSION}): encrypted L3/ICMP/SRTP/TCP tunnel with adaptive FEC and delay-based pacing."
                 break ;;
-            *) warn "Please enter 1-15 or transport name." ;;
+            16|gost|gostv3|gost-h2)
+                TRANSPORT="gost"
+                info "GOST (${GOST_VERSION}): multiplexed H2/mTLS/TLS/WSS/gRPC relay tunnel (MIT, forward & reverse)."
+                break ;;
+            *) warn "Please enter 1-16 or transport name." ;;
         esac
     done
     case "$TRANSPORT" in
@@ -1098,6 +1114,11 @@ select_transport_release() {
     if [ "$TRANSPORT" = "wattun" ]; then
         VERSION="$WATTUN_VERSION"
         info "WatTunnel (${VERSION}): match carrier, FEC, and key on BOTH peers."
+        return 0
+    fi
+    if [ "$TRANSPORT" = "gost" ]; then
+        VERSION="$GOST_VERSION"
+        info "GOST (${VERSION}): match transport, reverse mode, and PSK on BOTH peers."
         return 0
     fi
     local min="$TRANSPORT_MIN_VERSION"
@@ -1870,7 +1891,7 @@ health_check() {
             warn "Checksum mismatch detected in ${BUNDLE_DIR} — run option [12] Update Panel & Core."
         fi
     fi
-    for _b in "$LAUNCHER:DaggerLauncher" "$WATTUN_BIN:WatTunnel" "$PAQET_BIN:quantom-paqet-x"; do
+    for _b in "$LAUNCHER:DaggerLauncher" "$WATTUN_BIN:WatTunnel" "$GOST_BIN:GOST" "$PAQET_BIN:quantom-paqet-x"; do
         local _bp="${_b%%:*}" _bn="${_b##*:}"
         if [ -x "$_bp" ]; then
             ok "${_bn}: installed (${_bp})"
@@ -2353,6 +2374,338 @@ ensure_wattun_binary() {
     ok "WatTunnel ready: ${WATTUN_BIN} (${WATTUN_VERSION})"
 }
 
+gost_validate_transport() {
+    case "${1:-}" in
+        h2|mtls|tls|wss|mwss|grpc|h2c|ws) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+ensure_gost_binary() {
+    local tmp actual ext_dir found
+    if [ -x "$GOST_BIN" ]; then
+        if "$GOST_BIN" -V 2>&1 | grep -q "${GOST_VERSION#v}"; then
+            ok "GOST ready: ${GOST_BIN} (${GOST_VERSION})"
+            return 0
+        fi
+    fi
+    info "Fetching official GOST ${GOST_VERSION} (linux_amd64)..."
+    tmp=$(mktemp "/tmp/.gost.XXXXXX.tar.gz") || error "Cannot create temp file."
+    if command -v curl >/dev/null 2>&1; then
+        curl --fail --silent --show-error --location --retry 3 --retry-delay 2 --connect-timeout 15 -o "$tmp" "$GOST_DOWNLOAD_URL" || { rm -f "$tmp"; error "Failed to download GOST ${GOST_VERSION}."; }
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -O "$tmp" "$GOST_DOWNLOAD_URL" || { rm -f "$tmp"; error "Failed to download GOST ${GOST_VERSION}."; }
+    else
+        rm -f "$tmp"
+        error "curl or wget is required to download GOST."
+    fi
+    actual=$(sha256sum "$tmp" | awk '{print tolower($1)}')
+    if [ "$actual" != "$GOST_SHA256" ]; then
+        rm -f "$tmp"
+        error "GOST checksum mismatch (got ${actual})."
+    fi
+    ext_dir=$(mktemp -d "/tmp/.gost-ext.XXXXXX") || { rm -f "$tmp"; error "Cannot create temp dir."; }
+    if ! tar -xzf "$tmp" -C "$ext_dir" --no-same-owner gost; then
+        rm -rf "$tmp" "$ext_dir"
+        error "Failed to extract GOST binary."
+    fi
+    found="$ext_dir/gost"
+    [ -f "$found" ] || { rm -rf "$tmp" "$ext_dir"; error "GOST binary missing in archive."; }
+    mkdir -p "$(dirname "$GOST_BIN")" || { rm -rf "$tmp" "$ext_dir"; error "Cannot create $(dirname "$GOST_BIN")."; }
+    if [ -e "$GOST_BIN" ]; then
+        cp -p "$GOST_BIN" "${GOST_BIN}.backup-$(date -u +%Y%m%dT%H%M%S)-$$" 2>/dev/null || true
+    fi
+    install -m 755 "$found" "${GOST_BIN}.new" && mv -f "${GOST_BIN}.new" "$GOST_BIN" || { rm -rf "$tmp" "$ext_dir"; error "Cannot install ${GOST_BIN}."; }
+    rm -rf "$tmp" "$ext_dir"
+    ok "GOST ready: ${GOST_BIN} (${GOST_VERSION})"
+}
+
+ask_gost_settings() {
+    local role="${1:-server}"
+    echo ""
+    ui_box_top "GOST ${GOST_VERSION} Settings" "$role"
+    ui_box_line "  ${C_GOLD}1)${NC} ${C_WHITE}h2${NC}    ${C_MUTED}HTTP/2 over TLS (fast multi-stream DL — recommended)${NC}"
+    ui_box_line "  ${C_GOLD}2)${NC} ${C_WHITE}mtls${NC}  ${C_MUTED}Multiplexed TLS (fast balanced)${NC}"
+    ui_box_line "  ${C_GOLD}3)${NC} ${C_WHITE}tls${NC}   ${C_MUTED}Plain TLS stream${NC}"
+    ui_box_line "  ${C_GOLD}4)${NC} ${C_WHITE}wss${NC}   ${C_MUTED}WebSocket + TLS${NC}"
+    ui_box_line "  ${C_GOLD}5)${NC} ${C_WHITE}mwss${NC}  ${C_MUTED}Multiplexed WebSocket + TLS${NC}"
+    ui_box_line "  ${C_GOLD}6)${NC} ${C_WHITE}grpc${NC}  ${C_MUTED}gRPC over HTTP/2 + TLS${NC}"
+    ui_box_bottom
+    echo ""
+    local gt_c
+    while true; do
+        ask gt_c "GOST transport" "1"
+        case "$gt_c" in
+            1|h2)   GOST_TRANSPORT="h2"; break ;;
+            2|mtls) GOST_TRANSPORT="mtls"; break ;;
+            3|tls)  GOST_TRANSPORT="tls"; break ;;
+            4|wss)  GOST_TRANSPORT="wss"; break ;;
+            5|mwss) GOST_TRANSPORT="mwss"; break ;;
+            6|grpc) GOST_TRANSPORT="grpc"; break ;;
+            h2c|ws) GOST_TRANSPORT="$gt_c"; break ;;
+            *) warn "Choose 1-6 or transport name." ;;
+        esac
+    done
+    local _gr
+    ask _gr "Enable REVERSE mode (Exit dials Entry — faster upload)? (y/n)" "n"
+    if [ "$_gr" = "y" ] || [ "$_gr" = "Y" ]; then
+        GOST_REVERSE="true"
+    else
+        GOST_REVERSE="false"
+    fi
+    local _gu
+    ask _gu "Also forward UDP on mapped ports? (y/n)" "n"
+    if [ "$_gu" = "y" ] || [ "$_gu" = "Y" ]; then
+        GOST_UDP="true"
+    else
+        GOST_UDP="false"
+    fi
+    if [ "$GOST_TRANSPORT" != "h2c" ] && [ "$GOST_TRANSPORT" != "ws" ]; then
+        ask GOST_SNI "Optional TLS SNI (blank = auto)" ""
+    else
+        GOST_SNI=""
+    fi
+}
+
+_gost_normalize_ports() {
+    python3 - "$@" <<'PY'
+import sys
+out = []
+for raw in sys.argv[1:]:
+    s = raw.strip()
+    if not s:
+        continue
+    if "=" in s:
+        l, r = s.split("=", 1)
+    elif ":" in s:
+        l, r = s.split(":", 1)
+    else:
+        l, r = s, s
+    l, r = int(l.strip()), int(r.strip())
+    assert 1 <= l <= 65535 and 1 <= r <= 65535
+    out.append(f"{l}:{r}")
+print(",".join(out))
+PY
+}
+
+# DaggerConnect Server (Entry/Iran) -> GOST
+# Forward: TCP/UDP forwarders -> chain(relay+<tr) -> Exit:<port>
+# Reverse: relay+<tr server with bind:true on :<port>
+write_server_config_gost() {
+    local peer_ip="$1" port="$2" psk="$3" tr="$4" rev="$5" udp="$6" sni="$7"
+    shift 7
+    local port_specs
+    port_specs=$(_gost_normalize_ports "$@") || error "Invalid port mapping for GOST; config unchanged."
+    GOST_PORT_SPECS="$port_specs"
+    GS_PID="$PAIR_PROFILE_ID" GS_PEER="$peer_ip" GS_PORT="$port" GS_PSK="$psk" \
+    GS_TR="$tr" GS_REV="$rev" GS_UDP="$udp" GS_SNI="$sni" GS_PORTS="$port_specs" \
+    python3 - "$CONFIG" <<'PY'
+import json, os, sys
+e = os.environ
+tr = e["GS_TR"].strip()
+rev = e["GS_REV"] == "true"
+udp = e["GS_UDP"] == "true"
+psk = e["GS_PSK"]
+peer = e["GS_PEER"].strip()
+port = int(e["GS_PORT"])
+sni = e.get("GS_SNI", "").strip()
+is_tls = tr not in ("h2c", "ws")
+
+def parse_ports(s):
+    out = []
+    for item in s.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        l, r = item.split(":", 1)
+        out.append((int(l), int(r)))
+    return out
+
+lines = [f'# DaggerConnect gost | profile_id: {e["GS_PID"]} | tr: {tr} | rev: {str(rev).lower()} | udp: {str(udp).lower()}']
+if rev:
+    lines += [
+        "services:",
+        "  - name: dagger-gost-relay-rev",
+        f'    addr: ":{port}"',
+        "    handler:",
+        "      type: relay",
+        "      auth:",
+        "        username: dagger",
+        f"        password: {json.dumps(psk)}",
+        "      metadata:",
+        "        bind: true",
+        "    listener:",
+        f"      type: {tr}",
+    ]
+else:
+    lines.append("services:")
+    for lp, rp in parse_ports(e["GS_PORTS"]):
+        lines += [
+            f"  - name: fwd-tcp-{lp}",
+            f'    addr: "0.0.0.0:{lp}"',
+            "    handler:",
+            "      type: tcp",
+            "      chain: dagger-chain",
+            "    listener:",
+            "      type: tcp",
+            "    forwarder:",
+            "      nodes:",
+            f"        - name: target-{rp}",
+            f'          addr: "127.0.0.1:{rp}"',
+        ]
+        if udp:
+            lines += [
+                f"  - name: fwd-udp-{lp}",
+                f'    addr: "0.0.0.0:{lp}"',
+                "    handler:",
+                "      type: udp",
+                "      chain: dagger-chain",
+                "    listener:",
+                "      type: udp",
+                "    forwarder:",
+                "      nodes:",
+                f"        - name: target-u-{rp}",
+                f'          addr: "127.0.0.1:{rp}"',
+            ]
+    lines += [
+        "chains:",
+        "  - name: dagger-chain",
+        "    hops:",
+        "      - name: hop-exit",
+        "        nodes:",
+        "          - name: exit",
+        f'            addr: "{peer}:{port}"',
+        "            connector:",
+        "              type: relay",
+        "              auth:",
+        "                username: dagger",
+        f"                password: {json.dumps(psk)}",
+        "            dialer:",
+        f"              type: {tr}",
+    ]
+    if is_tls and sni:
+        lines += [
+            "              tls:",
+            f"                serverName: {json.dumps(sni)}",
+            "                secure: false",
+        ]
+    elif is_tls:
+        lines += [
+            "              tls:",
+            "                secure: false",
+        ]
+open(sys.argv[1], "w", encoding="utf-8").write("\n".join(lines) + "\n")
+PY
+}
+
+# DaggerConnect Client (Exit/Foreign) -> GOST
+# Forward: relay+<tr server on :<port>
+# Reverse: rtcp/rudp forwarders -> chain(relay+<tr) -> Entry:<port>
+write_client_config_gost() {
+    local port="$1" psk="$2" tr="$3" rev="$4" udp="$5" sni="$6" entry_ip="${7:-}" port_specs="${8:-}"
+    GS_PID="$PAIR_PROFILE_ID" GS_PORT="$port" GS_PSK="$psk" GS_TR="$tr" \
+    GS_REV="$rev" GS_UDP="$udp" GS_SNI="$sni" GS_ENTRY="$entry_ip" GS_PORTS="$port_specs" \
+    python3 - "$CONFIG" <<'PY'
+import json, os, sys
+e = os.environ
+tr = e["GS_TR"].strip()
+rev = e["GS_REV"] == "true"
+udp = e["GS_UDP"] == "true"
+psk = e["GS_PSK"]
+entry = e.get("GS_ENTRY", "").strip()
+port = int(e["GS_PORT"])
+sni = e.get("GS_SNI", "").strip()
+is_tls = tr not in ("h2c", "ws")
+
+def parse_ports(s):
+    out = []
+    for item in s.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        l, r = item.split(":", 1)
+        out.append((int(l), int(r)))
+    return out
+
+lines = [f'# DaggerConnect gost | profile_id: {e["GS_PID"]} | tr: {tr} | rev: {str(rev).lower()} | udp: {str(udp).lower()}']
+if rev:
+    ports = parse_ports(e.get("GS_PORTS", ""))
+    lines.append("services:")
+    for lp, rp in ports:
+        lines += [
+            f"  - name: rev-tcp-{lp}",
+            f'    addr: "0.0.0.0:{lp}"',
+            "    handler:",
+            "      type: rtcp",
+            "      chain: dagger-chain",
+            "    listener:",
+            "      type: rtcp",
+            "      chain: dagger-chain",
+            "    forwarder:",
+            "      nodes:",
+            f"        - name: target-{rp}",
+            f'          addr: "127.0.0.1:{rp}"',
+        ]
+        if udp:
+            lines += [
+                f"  - name: rev-udp-{lp}",
+                f'    addr: "0.0.0.0:{lp}"',
+                "    handler:",
+                "      type: rudp",
+                "      chain: dagger-chain",
+                "    listener:",
+                "      type: rudp",
+                "      chain: dagger-chain",
+                "    forwarder:",
+                "      nodes:",
+                f"        - name: target-u-{rp}",
+                f'          addr: "127.0.0.1:{rp}"',
+            ]
+    lines += [
+        "chains:",
+        "  - name: dagger-chain",
+        "    hops:",
+        "      - name: hop-entry",
+        "        nodes:",
+        "          - name: entry",
+        f'            addr: "{entry}:{port}"',
+        "            connector:",
+        "              type: relay",
+        "              auth:",
+        "                username: dagger",
+        f"                password: {json.dumps(psk)}",
+        "            dialer:",
+        f"              type: {tr}",
+    ]
+    if is_tls and sni:
+        lines += [
+            "              tls:",
+            f"                serverName: {json.dumps(sni)}",
+            "                secure: false",
+        ]
+    elif is_tls:
+        lines += [
+            "              tls:",
+            "                secure: false",
+        ]
+else:
+    lines += [
+        "services:",
+        "  - name: dagger-gost-relay",
+        f'    addr: ":{port}"',
+        "    handler:",
+        "      type: relay",
+        "      auth:",
+        "        username: dagger",
+        f"        password: {json.dumps(psk)}",
+        "    listener:",
+        f"      type: {tr}",
+    ]
+open(sys.argv[1], "w", encoding="utf-8").write("\n".join(lines) + "\n")
+PY
+}
+
+
 update_launcher() {
     hr "Install bundled offline core"
     echo ""
@@ -2367,6 +2720,9 @@ update_launcher() {
     fi
     if [ -f "$BUNDLE_DIR/wattun" ] || [ -x "$WATTUN_BIN" ]; then
         ensure_wattun_binary
+    fi
+    if [ -x "$GOST_BIN" ]; then
+        ensure_gost_binary
     fi
 
     mapfile -t SERVICES < <(list_services)
@@ -4967,6 +5323,20 @@ PY
                 fi
                 error "Invalid WatTunnel YAML configuration; service and config unchanged."
             fi
+        elif [ "$TRANSPORT" = "gost" ]; then
+            if ! python3 - "$CONFIG" <<'PY' >/dev/null 2>&1
+import sys
+txt = open(sys.argv[1], encoding="utf-8").read()
+assert txt.strip() and "\t" not in txt and "services:" in txt
+PY
+            then
+                if [ -f "${CONFIG}.prev" ]; then
+                    mv -f "${CONFIG}.prev" "$CONFIG"
+                else
+                    rm -f "$CONFIG"
+                fi
+                error "Invalid GOST YAML configuration; service and config unchanged."
+            fi
         elif ! python3 - "$CONFIG" <<'PY' >/dev/null 2>&1
 import os, sys
 p = sys.argv[1]
@@ -5087,6 +5457,35 @@ LimitNOFILE=1048576
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=DaggerConnect-wattun
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl daemon-reload
+        systemctl enable "$SERVICE_NAME" > /dev/null 2>&1
+        ok "Service installed: ${SERVICE_NAME}"
+        return 0
+    fi
+    if [ "$TRANSPORT" = "gost" ]; then
+        cat > "$SERVICE_FILE" << EOF
+[Unit]
+Description=Dagger Tunnel (${SERVICE_NAME}) - GOST (${GOST_TRANSPORT})
+Documentation=https://github.com/go-gost/gost https://github.com/xemadx/DaggerConnect-5.0.0
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=${GOST_BIN} -C ${CONFIG}
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+KillSignal=SIGTERM
+LimitNOFILE=1048576
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=DaggerConnect-gost
 
 [Install]
 WantedBy=multi-user.target
@@ -5284,6 +5683,10 @@ install_server() {
         ensure_wattun_binary
         CONFIG_FMT="yaml"
         CONFIG="${CONFIG_DIR}/${SERVICE_NAME}.yaml"
+    elif [ "$TRANSPORT" = "gost" ]; then
+        ensure_gost_binary
+        CONFIG_FMT="yaml"
+        CONFIG="${CONFIG_DIR}/${SERVICE_NAME}.yaml"
     fi
     select_transport_release server || return 1
     echo ""
@@ -5306,6 +5709,14 @@ install_server() {
         else
             PORT="0"
             info "Raw IP carrier (${WATTUN_CARRIER}) uses no tunnel port."
+        fi
+        echo ""
+    elif [ "$TRANSPORT" = "gost" ]; then
+        ask_gost_settings server
+        if [ "${GOST_REVERSE:-false}" = "true" ]; then
+            ask_free_port PORT "Local Entry listen port for reverse GOST (${GOST_TRANSPORT})" 8443 1 65535 normal
+        else
+            ask_num_range PORT "Remote Exit GOST relay port (${GOST_TRANSPORT})" 8443 1 65535
         fi
         echo ""
     elif [ "$TRANSPORT" = "xhttp" ] || [ "$TRANSPORT" = "xhttps" ]; then
@@ -5334,6 +5745,19 @@ install_server() {
     echo ""
 
     case "$TRANSPORT" in
+        gost)
+            if [ "${GOST_REVERSE:-false}" = "true" ]; then
+                GOST_PEER_IP=""
+                info "Reverse mode enabled: Exit server will dial THIS Entry server (${SERVER_PUBLIC_IP}:${PORT})."
+            else
+                while true; do
+                    ask_required GOST_PEER_IP "Remote Exit IPv4 (Foreign server running GOST relay)"
+                    validate_ip "$GOST_PEER_IP" && break
+                    warn "Enter a valid IPv4 address."
+                done
+            fi
+            echo ""
+            ;;
         wattun)
             if [ "${WATTUN_REVERSE:-false}" = "true" ]; then
                 WATTUN_PEER_IP=""
@@ -5515,6 +5939,9 @@ install_server() {
             WATTUN_ALLOW_PORTS=$(IFS=','; echo "${PORTS[*]}")
             write_server_config_wattun "$WATTUN_PEER_IP" "$PORT" "$PSK" "$WATTUN_CARRIER" "$WATTUN_FEC" "$WATTUN_SNI" "${PORTS[@]}"
             ;;
+        gost)
+            write_server_config_gost "$GOST_PEER_IP" "$PORT" "$PSK" "$GOST_TRANSPORT" "$GOST_REVERSE" "$GOST_UDP" "$GOST_SNI" "${PORTS[@]}"
+            ;;
         quantom-paqet-x) write_server_config_quantom_paqet_x "$PAQET_PEER_IP" "$PORT" "$PSK" "$PAQET_IFACE" "$PAQET_LOCAL_IP" "$PAQET_ROUTER_MAC" "$PAQET_MODE" "$PAQET_BLOCK" "$PAQET_MTU" "$PAQET_CONN" "${PORTS[@]}" ;;
     esac
     config_write_end
@@ -5641,16 +6068,30 @@ install_client() {
         ensure_wattun_binary
         CONFIG_FMT="yaml"
         CONFIG="${CONFIG_DIR}/${SERVICE_NAME}.yaml"
+    elif [ "$TRANSPORT" = "gost" ]; then
+        ensure_gost_binary
+        CONFIG_FMT="yaml"
+        CONFIG="${CONFIG_DIR}/${SERVICE_NAME}.yaml"
     fi
     select_transport_release client || return 1
     echo ""
 
-    if [ "$TRANSPORT" != "tun" ] && [ "$TRANSPORT" != "xhttp" ] && [ "$TRANSPORT" != "xhttps" ] && [ "$TRANSPORT" != "quantom-paqet-x" ] && [ "$TRANSPORT" != "wattun" ]; then
+    if [ "$TRANSPORT" != "tun" ] && [ "$TRANSPORT" != "xhttp" ] && [ "$TRANSPORT" != "xhttps" ] && [ "$TRANSPORT" != "quantom-paqet-x" ] && [ "$TRANSPORT" != "wattun" ] && [ "$TRANSPORT" != "gost" ]; then
         ask_connection_pool
     fi
 
     if [ "$TRANSPORT" = "tun" ]; then
         SERVER_PORT="8443"
+    elif [ "$TRANSPORT" = "gost" ]; then
+        ask_gost_settings client
+        if [ "${GOST_REVERSE:-false}" = "true" ]; then
+            ask_num_range PORT "Entry server listen port for reverse GOST (${GOST_TRANSPORT})" 8443 1 65535
+            ask GOST_PORT_SPECS "Mapped ports (e.g. 24881:2053,24882:443)" "24881:2053"
+        else
+            ask_free_port PORT "Listen port for GOST relay (${GOST_TRANSPORT})" 8443 1 65535 normal
+        fi
+        SERVER_PORT="$PORT"
+        echo ""
     elif [ "$TRANSPORT" = "wattun" ]; then
         ask_wattun_settings client
         if [ "$WATTUN_CARRIER" = "fortress" ]; then
@@ -5697,6 +6138,17 @@ install_client() {
     echo ""
 
     case "$TRANSPORT" in
+        gost)
+            if [ "${GOST_REVERSE:-false}" = "true" ]; then
+                while true; do
+                    ask_required SERVER_IP "Entry (Iran) server IPv4 to dial in reverse mode"
+                    validate_ip "$SERVER_IP" && break
+                    warn "Enter a valid IPv4 address."
+                done
+            else
+                SERVER_IP="0.0.0.0"
+            fi
+            ;;
         wattun)
             if [ "${WATTUN_REVERSE:-false}" = "true" ]; then
                 while true; do
@@ -5878,6 +6330,7 @@ install_client() {
                      "$XHTTP_INSECURE" "$XHTTP_CDN" "$XHTTP_CDN_HOST" "$XHTTP_CDN_PORT" "$XHTTP_CDN_IPS" \
                      "$XHTTP_ORIGIN_PORT" "$CERT_FILE" "$KEY_FILE" "$XHTTP_PUBLIC_IP" ;;
         tun)     write_client_config_tun     "$SERVER_PORT" "$PSK" "$TUN_LOCAL_IP" "$TUN_PEER_IP" "$TUN_LOCAL_ADDR" "$TUN_REMOTE_ADDR" "$TUN_ENCAP" "$TUN_PROFILE" "$TUN_IFACE" "$TUN_SPOOF_SRC" "$TUN_SPOOF_DST" "$TUN_DCPI" "$TUN_NAME" "$TUN_HEARTBEAT_SEC" "$TUN_IDLE_TIMEOUT_SEC" ;;
+        gost) write_client_config_gost "$SERVER_PORT" "$PSK" "$GOST_TRANSPORT" "$GOST_REVERSE" "$GOST_UDP" "$GOST_SNI" "$SERVER_IP" "$GOST_PORT_SPECS" ;;
         wattun) write_client_config_wattun "$SERVER_PORT" "$PSK" "$WATTUN_CARRIER" "$WATTUN_FEC" "$WATTUN_ALLOW_PORTS" "$SERVER_IP" ;;
         quantom-paqet-x) write_client_config_quantom_paqet_x "$SERVER_PORT" "$PSK" "$PAQET_IFACE" "$PAQET_LOCAL_IP" "$PAQET_ROUTER_MAC" "$PAQET_MODE" "$PAQET_BLOCK" "$PAQET_MTU" ;;
     esac
@@ -6286,6 +6739,16 @@ def inspect_one(cfg_path, unit_path):
             elif pq_role or m_role:
                 r = str(pq_role or m_role.group(1)).strip()
                 role = "server" if r == "client" else ("client" if r == "server" else r)
+    elif "DaggerConnect gost" in text or "DaggerConnect-gost" in unit_txt:
+        m_tr = re.search(r"\|\s*tr:\s*([a-z0-9]+)", text)
+        m_rv = re.search(r"\|\s*rev:\s*(true|false)", text)
+        g_tr = m_tr.group(1) if m_tr else "h2"
+        g_rv = (m_rv.group(1) == "true") if m_rv else False
+        transport = f"gost/{g_tr}" + (" (rev)" if g_rv else "")
+        role = "server" if ("fwd-tcp-" in text or "bind: true" in text) else "client"
+        m_ep = re.search(r'addr:\s*"([^"]+)"', text)
+        if m_ep:
+            endpoint = m_ep.group(1)
     elif (
         "DaggerConnect wattun" in text
         or "DaggerConnect-wattun" in unit_txt
@@ -7183,6 +7646,11 @@ except Exception:
     PAIR_WT_UDPDNS="${WATTUN_UDP_DNS:-}" \
     PAIR_WT_SESS="${WATTUN_SESSIONS:-}" \
     PAIR_WT_CONNS="${WATTUN_CONNS:-}" \
+    PAIR_GS_TR="${GOST_TRANSPORT:-h2}" \
+    PAIR_GS_REV="${GOST_REVERSE:-false}" \
+    PAIR_GS_UDP="${GOST_UDP:-false}" \
+    PAIR_GS_SNI="${GOST_SNI:-}" \
+    PAIR_GS_PORTS="${GOST_PORT_SPECS:-}" \
     python3 -c '
 import base64, json, os
 e = os.environ
@@ -7238,6 +7706,16 @@ elif tr == "quantom-paqet-x":
     d["pq_block"] = e["PAIR_PAQET_BLOCK"]
     d["pq_mtu"] = int(e["PAIR_PAQET_MTU"])
     d["pq_conn"] = int(e["PAIR_PAQET_CONN"])
+elif tr == "gost":
+    d["g_tr"] = e.get("PAIR_GS_TR", "h2")
+    if e.get("PAIR_GS_REV") == "true":
+        d["g_rev"] = True
+    if e.get("PAIR_GS_UDP") == "true":
+        d["g_udp"] = True
+    if e.get("PAIR_GS_SNI"):
+        d["g_sni"] = e["PAIR_GS_SNI"]
+    if e.get("PAIR_GS_PORTS"):
+        d["g_ports"] = e["PAIR_GS_PORTS"]
 elif tr == "wattun":
     d["wt_carrier"] = e["PAIR_WT_CARRIER"]
     d["wt_fec"] = e["PAIR_WT_FEC"]
@@ -7305,6 +7783,11 @@ vals = {
     "WATTUN_PEER_IP": doc.get("client_ip", ""),
     "WATTUN_CARRIER": spec.get("wattun_carrier", "ipip"),
     "WATTUN_FEC": spec.get("wattun_fec", "auto"),
+    "GOST_TRANSPORT": spec.get("gost_transport", "h2"),
+    "GOST_REVERSE": "true" if spec.get("gost_reverse") else "false",
+    "GOST_UDP": "false",
+    "GOST_SNI": "",
+    "GOST_PEER_IP": doc.get("client_ip", ""),
     "TUN_PROFILE": spec.get("tun_profile", "tcp"),
     "TUN_DCPI": "yes" if spec.get("dcpi") else "no",
     "DC6_IPV6": doc.get("server_ip6", "::") or "::",
@@ -7335,6 +7818,9 @@ PY
         ask_service_name "$def_name" "yaml"
     elif [ "$TRANSPORT" = "wattun" ]; then
         ensure_wattun_binary
+        ask_service_name "$def_name" "yaml"
+    elif [ "$TRANSPORT" = "gost" ]; then
+        ensure_gost_binary
         ask_service_name "$def_name" "yaml"
     else
         ask_service_name "$def_name"
@@ -7484,6 +7970,9 @@ PY
                      "$XHTTP_CDN" "$XHTTP_CDN_HOST" "$XHTTP_CDN_PORT" "$XHTTP_CDN_IPS" "$XHTTP_INSECURE" \
                      "$XHTTP_CDN_POOL" "$XHTTP_PEER_IP" "${PORTS[@]}" ;;
         tun)     write_server_config_tun     "$PORT" "$PSK" "$TUN_LOCAL_IP" "$TUN_PEER_IP" "$TUN_LOCAL_ADDR" "$TUN_REMOTE_ADDR" "$TUN_ENCAP" "$TUN_PROFILE" "$TUN_IFACE" "$TUN_SPOOF_SRC" "$TUN_SPOOF_DST" "$TUN_DCPI" "$TUN_NAME" "$TUN_HEARTBEAT_SEC" "$TUN_IDLE_TIMEOUT_SEC" "${PORTS[@]}" ;;
+        gost)
+            write_server_config_gost "$GOST_PEER_IP" "$PORT" "$PSK" "$GOST_TRANSPORT" "$GOST_REVERSE" "$GOST_UDP" "$GOST_SNI" "${PORTS[@]}"
+            ;;
         wattun)
             WATTUN_ALLOW_PORTS=$(IFS=','; echo "${PORTS[*]}")
             write_server_config_wattun "$WATTUN_PEER_IP" "$PORT" "$PSK" "$WATTUN_CARRIER" "$WATTUN_FEC" "$WATTUN_SNI" "${PORTS[@]}"
@@ -7585,6 +8074,11 @@ vals = {
     "WATTUN_UDP_DNS": str(d.get("wt_udpdns", "")),
     "WATTUN_SESSIONS": str(d.get("wt_sess", "")),
     "WATTUN_CONNS": str(d.get("wt_conns", "")),
+    "GOST_TRANSPORT": str(d.get("g_tr", "h2")),
+    "GOST_REVERSE": "true" if d.get("g_rev") else "false",
+    "GOST_UDP": "true" if d.get("g_udp") else "false",
+    "GOST_SNI": str(d.get("g_sni", "")),
+    "GOST_PORT_SPECS": str(d.get("g_ports", "")),
 }
 for k, v in vals.items():
     print(f"{k}={shlex.quote(str(v))}")
@@ -7620,6 +8114,11 @@ PY
         CONFIG_FMT="yaml"
         cfg_ext="yaml"
         VERSION="$WATTUN_VERSION"
+    elif [ "$TRANSPORT" = "gost" ]; then
+        ensure_gost_binary
+        CONFIG_FMT="yaml"
+        cfg_ext="yaml"
+        VERSION="$GOST_VERSION"
     fi
 
     if service_name_taken_by_system "$LABEL"; then
@@ -7718,6 +8217,8 @@ PY
         if [ -n "$TUN_SPOOF_SRC" ] || [ -n "$TUN_SPOOF_DST" ]; then
             info "Spoof     : src=${TUN_SPOOF_SRC:-none}  dst=${TUN_SPOOF_DST:-none} (swapped from server)"
         fi
+    elif [ "$TRANSPORT" = "gost" ]; then
+        info "GOST      : ${GOST_TRANSPORT} | rev=${GOST_REVERSE} | udp=${GOST_UDP}"
     elif [ "$TRANSPORT" = "wattun" ]; then
         info "Carrier   : ${WATTUN_CARRIER} | FEC: ${WATTUN_FEC} | Allow: ${WATTUN_ALLOW_PORTS:-any}"
     elif [ "$TRANSPORT" = "quantom-paqet-x" ]; then
@@ -7751,6 +8252,7 @@ PY
                      "$XHTTP_INSECURE" "$XHTTP_CDN" "$XHTTP_CDN_HOST" "$XHTTP_CDN_PORT" "$XHTTP_CDN_IPS" \
                      "$XHTTP_ORIGIN_PORT" "$CERT_FILE" "$KEY_FILE" "$XHTTP_PUBLIC_IP" ;;
         tun)     write_client_config_tun     "$SERVER_PORT" "$PSK" "$TUN_LOCAL_IP" "$TUN_PEER_IP" "$TUN_LOCAL_ADDR" "$TUN_REMOTE_ADDR" "$TUN_ENCAP" "$TUN_PROFILE" "$TUN_IFACE" "$TUN_SPOOF_SRC" "$TUN_SPOOF_DST" "$TUN_DCPI" "$TUN_NAME" "$TUN_HEARTBEAT_SEC" "$TUN_IDLE_TIMEOUT_SEC" ;;
+        gost) write_client_config_gost "$SERVER_PORT" "$PSK" "$GOST_TRANSPORT" "$GOST_REVERSE" "$GOST_UDP" "$GOST_SNI" "$SERVER_IP" "$GOST_PORT_SPECS" ;;
         wattun) write_client_config_wattun "$SERVER_PORT" "$PSK" "$WATTUN_CARRIER" "$WATTUN_FEC" "$WATTUN_ALLOW_PORTS" "$SERVER_IP" ;;
         quantom-paqet-x) write_client_config_quantom_paqet_x "$SERVER_PORT" "$PSK" "$PAQET_IFACE" "$PAQET_LOCAL_IP" "$PAQET_ROUTER_MAC" "$PAQET_MODE" "$PAQET_BLOCK" "$PAQET_MTU" ;;
         *)       error "Unsupported transport in pair link: ${TRANSPORT}" ;;
@@ -7795,6 +8297,7 @@ linktest_listen() {
     ensure_launcher server
     ensure_paqet_binary
     ensure_wattun_binary
+    ensure_gost_binary
     install_openssl
     SERVER_PUBLIC_IP=""
     ask_server_public_ip
@@ -7807,6 +8310,7 @@ linktest_listen() {
         --launcher "$LAUNCHER" \
         --paqet "$PAQET_BIN" \
         --wattun "$WATTUN_BIN" \
+        --gost "$GOST_BIN" \
         --ip "$SERVER_PUBLIC_IP" \
         --ctrl-port "$ctrl_port" \
         --tunnel-port "$tunnel_port" \
@@ -7867,8 +8371,9 @@ linktest_probe() {
     ensure_launcher client
     ensure_paqet_binary
     ensure_wattun_binary
+    ensure_gost_binary
     install_openssl
-    local -a args=(client --launcher "$LAUNCHER" --paqet "$PAQET_BIN" --wattun "$WATTUN_BIN" --link "$link" --mode "$mode")
+    local -a args=(client --launcher "$LAUNCHER" --paqet "$PAQET_BIN" --wattun "$WATTUN_BIN" --gost "$GOST_BIN" --link "$link" --mode "$mode")
     if [ -n "$only_ids" ]; then
         args+=(--only "$only_ids")
     fi
@@ -7880,7 +8385,7 @@ linktest_probe() {
 
 linktest_menu() {
     hr "End-to-End Tunnel Tester"
-    ui_box_top "Tunnel Benchmark Suite" "30 transports"
+    ui_box_top "Tunnel Benchmark Suite" "36 transports"
     ui_box_line "${C_MUTED}Real speed, ping, jitter & stability test between Server and Client.${NC}"
     ui_box_sep
     ui_box_line "  ${C_GOLD}1)${NC} ${C_WHITE}Server${NC}  ${C_MUTED}Generate Test Link & wait for Client${NC}"
@@ -7965,7 +8470,7 @@ linktest_menu() {
 
 show_banner() {
     local dash_ip="" svc_total=0 svc_running=0 svc s_state
-    local svc_pill core_pill paqet_pill wattun_pill
+    local svc_pill core_pill paqet_pill wattun_pill gost_pill
 
     dash_ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src") {print $(i+1); exit}}' || true)
     [ -z "$dash_ip" ] && dash_ip="local"
@@ -8003,6 +8508,11 @@ show_banner() {
     else
         wattun_pill="${C_MUTED}${SYM_OFF}${NC}"
     fi
+    if [ -x "$GOST_BIN" ]; then
+        gost_pill="${C_OK}${SYM_OK}${NC}"
+    else
+        gost_pill="${C_MUTED}${SYM_OFF}${NC}"
+    fi
 
     echo ""
     ui_box_top "DAGGER TUNNEL" "Control Panel ${SYM_SEP} amd64"
@@ -8021,7 +8531,7 @@ show_banner() {
     fi
     ui_box_center "${LOGO_T1}T U N N E L${NC}  ${C_MUTED}${SYM_SEP}${NC}  ${C_ACCENT}Dagger Tunnel${NC}"
     ui_box_sep
-    ui_box_center "${C_MUTED}IPv4:${NC} ${C_WHITE}${dash_ip}${NC}  ${C_MUTED}|${NC}  ${C_MUTED}Tunnels:${NC} ${svc_pill}  ${C_MUTED}|${NC}  ${C_MUTED}Core:${NC} ${core_pill}  ${C_MUTED}|${NC}  ${C_MUTED}Paqet:${NC} ${paqet_pill}  ${C_MUTED}|${NC}  ${C_MUTED}WatTun:${NC} ${wattun_pill}"
+    ui_box_center "${C_MUTED}IPv4:${NC} ${C_WHITE}${dash_ip}${NC}  ${C_MUTED}|${NC}  ${C_MUTED}Tunnels:${NC} ${svc_pill}  ${C_MUTED}|${NC}  ${C_MUTED}Core:${NC} ${core_pill}  ${C_MUTED}|${NC}  ${C_MUTED}Paqet:${NC} ${paqet_pill}  ${C_MUTED}|${NC}  ${C_MUTED}WatTun:${NC} ${wattun_pill}  ${C_MUTED}|${NC}  ${C_MUTED}GOST:${NC} ${gost_pill}"
     ui_box_bottom
 }
 

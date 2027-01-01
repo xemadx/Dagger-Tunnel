@@ -243,7 +243,7 @@ def scan_occupied_resources(cfg_dir=None):
                     if tun.get("name"):
                         tun_names.add(str(tun["name"]).strip())
             else:
-                for m in re.finditer(r'(?m)^\s*(?:listen|origin_bind):\s*"?([^"\n]+)"?\s*$', txt):
+                for m in re.finditer(r'(?m)^\s*(?:listen(?:-[a-z0-9-]+)?|origin_bind):\s*"?([^"\n]+)"?\s*$', txt):
                     add_addr_port(m.group(1))
                 for m in re.finditer(r'(?m)^\s*-\s*listen:\s*"?([^"\n]+)"?\s*$', txt):
                     add_addr_port(m.group(1))
@@ -462,12 +462,15 @@ def resolve_wattun_binary(cli_arg=""):
 
 
 WATTUN_RAW_CARRIERS = frozenset({
-    "icmp", "gre", "ipip", "sit", "6to4", "xfrm-ipsec", "etherip", "l2tpv3",
+    "icmp", "gre", "ipip", "gre-tcp", "ipip-tcp", "sit", "6to4", "xfrm-ipsec", "etherip", "l2tpv3",
 })
 
 
 def wattun_needs_port(carrier):
-    return carrier not in WATTUN_RAW_CARRIERS
+    if carrier == "fortress":
+        return True
+    legs = [x.rsplit(":", 1)[0] if ":" in x else x for x in str(carrier).split("+")]
+    return any(leg not in WATTUN_RAW_CARRIERS for leg in legs)
 
 
 def build_wattun_config(role, spec, ctx):
@@ -1123,10 +1126,14 @@ class CoreRunner:
         self.proc = None
         self.log_path = None
         self._iptables_undo = []
+        self._tun_name = ""
 
     def start(self, config_doc, tag, extra_env=None, is_paqet=False, paqet_role="", tunnel_port=0, peer_ip="", is_wattun=False):
         self.stop()
         self.log_path = os.path.join(self.workdir, f"{tag}.log")
+        self._tun_name = ""
+        if isinstance(config_doc, dict) and isinstance(config_doc.get("tun"), dict):
+            self._tun_name = str(config_doc["tun"].get("name") or "").strip()
         env = os.environ.copy()
         if is_wattun:
             cfg_path = os.path.join(self.workdir, f"{tag}.yaml")
@@ -1178,14 +1185,13 @@ class CoreRunner:
             "TCP forwarder listening",
             "client IPv4:",
             "scepter: channel up",
-            "wattun server up",
-            "wattun client up",
         )
+        wattun_up_re = re.compile(r"\bwattun\s+\S+\s+up\b")
         while time.monotonic() < deadline:
             if not self.is_alive():
                 return False
             tail = self.read_log_tail()
-            if any(m in tail for m in ready_markers):
+            if any(m in tail for m in ready_markers) or wattun_up_re.search(tail):
                 time.sleep(0.25)
                 return self.is_alive()
             time.sleep(0.1)
@@ -1242,7 +1248,9 @@ class CoreRunner:
         if self._iptables_undo:
             cleanup_paqet_iptables(self._iptables_undo)
             self._iptables_undo = []
-        cleanup_tun_device("dctst0")
+        if self._tun_name:
+            cleanup_tun_device(self._tun_name)
+            self._tun_name = ""
 
 
 # --- Data Echo & Throughput Server (runs on Client machine inside tunnel) ---
@@ -1668,7 +1676,7 @@ def score_result(r):
 
 
 def print_scoreboard(results):
-    col_widths = [16, 6, 5, 8, 7, 7, 6]
+    col_widths = [16, 6, 5, 10, 7, 7, 6]
     inner_w = sum(col_widths) + (len(col_widths) * 2) + (len(col_widths) - 1)
     box_w = inner_w + 2
 
@@ -1697,7 +1705,7 @@ def print_scoreboard(results):
         f"{C_TITLE}{'Transport':<16}{NC}",
         f"{C_TITLE}{'Status':<6}{NC}",
         f"{C_TITLE}{'Conn':>5}{NC}",
-        f"{C_TITLE}{'Ping/Jit':>8}{NC}",
+        f"{C_TITLE}{'Ping/Jit':>10}{NC}",
         f"{C_TITLE}{'Down Mb':>7}{NC}",
         f"{C_TITLE}{'Up Mb':>7}{NC}",
         f"{C_TITLE}{'Score':>6}{NC}",
@@ -1853,6 +1861,13 @@ def run_server_mode(args):
     link = encode_test_link(link_payload)
 
     class CtrlHandler(http.server.BaseHTTPRequestHandler):
+        def setup(self):
+            if ctrl_tls and isinstance(self.request, ssl.SSLSocket):
+                self.request.settimeout(10.0)
+                self.request.do_handshake()
+            self.request.settimeout(120.0)
+            super().setup()
+
         def log_message(self, fmt, *a):
             return
 
@@ -2030,13 +2045,19 @@ def run_server_mode(args):
         allow_reuse_address = True
         daemon_threads = True
 
+        def handle_error(self, request, client_address):
+            exc = sys.exc_info()[1]
+            if isinstance(exc, (ssl.SSLError, ConnectionResetError, BrokenPipeError, TimeoutError, OSError)):
+                return
+            super().handle_error(request, client_address)
+
     try:
         start_udp_echo_server(args.ctrl_port, udp_stop)
         httpd = ReusableHTTPServer(("0.0.0.0", args.ctrl_port), CtrlHandler)
         if ctrl_tls:
             _srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             _srv_ctx.load_cert_chain(certfile=cert, keyfile=key)
-            httpd.socket = _srv_ctx.wrap_socket(httpd.socket, server_side=True)
+            httpd.socket = _srv_ctx.wrap_socket(httpd.socket, server_side=True, do_handshake_on_connect=False)
     except OSError as exc:
         shutil.rmtree(workdir, ignore_errors=True)
         cprint(f"{RED}  Error: Cannot bind port {args.ctrl_port}: {exc}{NC}")

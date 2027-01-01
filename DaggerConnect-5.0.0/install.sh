@@ -1696,16 +1696,19 @@ PY
     fi
 
     step "Writing persistent settings to ${sysctl_file} ..."
+    local sysctl_tmp
+    sysctl_tmp=$(mktemp "${sysctl_file}.tmp.XXXXXX") || error "Cannot create temp sysctl file."
     {
-        printf '# Managed by DaggerConnect Optimize — high-throughput, low-latency tunnel tuning\n'
+        printf '# Managed by Dagger Tunnel Optimize — high-throughput, low-latency tunnel tuning\n'
         local kv k v
         for kv in "${sysctl_rows[@]}"; do
             k="${kv%%=*}"
             v="${kv#*=}"
             printf '%s = %s\n' "$k" "$v"
         done
-    } > "$sysctl_file"
-    chmod 644 "$sysctl_file"
+    } > "$sysctl_tmp"
+    chmod 644 "$sysctl_tmp"
+    mv -f "$sysctl_tmp" "$sysctl_file"
     [ -f "$legacy_file" ] && rm -f "$legacy_file"
     ok "Saved: ${sysctl_file}"
 
@@ -1906,6 +1909,34 @@ health_check() {
             warn "${svc}: ${st} | restarts=${nrest} | rss=$(( ${mem_kb:-0} / 1024 ))MB${flags}"
         fi
     done
+
+    if [ -d "$TLS_DIR" ] && command -v openssl >/dev/null 2>&1; then
+        local cert_files=()
+        mapfile -t cert_files < <(find "$TLS_DIR" -maxdepth 2 -type f \( -name '*.crt' -o -name '*.pem' \) ! -name '*key*' 2>/dev/null || true)
+        if [ ${#cert_files[@]} -gt 0 ]; then
+            echo ""
+            step "TLS Certificate Expiry"
+            local cf end_s days_left
+            for cf in "${cert_files[@]}"; do
+                end_s=$(openssl x509 -in "$cf" -noout -enddate 2>/dev/null | cut -d= -f2 || true)
+                [ -n "$end_s" ] || continue
+                days_left=$(python3 - "$end_s" <<'PY' 2>/dev/null || echo "?"
+import datetime, sys
+try:
+    dt = datetime.datetime.strptime(" ".join(sys.argv[1].split()), "%b %d %H:%M:%S %Y %Z")
+    print((dt - datetime.datetime.utcnow()).days)
+except Exception:
+    print("?")
+PY
+)
+                if [[ "$days_left" =~ ^-?[0-9]+$ ]] && [ "$days_left" -lt 14 ]; then
+                    warn "${cf}: expires in ${days_left} day(s)!"
+                else
+                    ok "${cf}: valid (${days_left} days left)"
+                fi
+            done
+        fi
+    fi
 
     echo ""
     step "Sysctl Shadow Check (boot persistence)"
@@ -5095,7 +5126,7 @@ PY
     cat > "$SERVICE_FILE" << EOF
 [Unit]
 Description=Dagger Tunnel (${SERVICE_NAME})
-Documentation=https://t.me/CyberPatcher https://github.com/itsFLoKi/daggerConnect
+Documentation=https://github.com/xemadx/DaggerConnect-5.0.0
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=0
@@ -5116,7 +5147,7 @@ KillSignal=SIGTERM
 LimitNOFILE=1048576
 StandardOutput=journal
 StandardError=journal
-SyslogIdentifier=DaggerConnect-CyberPatcher
+SyslogIdentifier=DaggerTunnel
 
 [Install]
 WantedBy=multi-user.target

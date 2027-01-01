@@ -5,7 +5,10 @@ import argparse
 import base64
 import glob
 import hmac
+import hashlib
+import http.client
 import http.server
+import ssl
 import ipaddress
 import json
 import os
@@ -24,6 +27,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
@@ -1824,6 +1828,15 @@ def run_server_mode(args):
     lock = threading.Lock()
     state = {"map_bind": None, "map_target": None, "spec": None, "client_ip": "", "server_local_ip": server_local_ip, "cf_cfg": None, "tun_la": "10.255.254.1", "tun_ra": "10.255.254.2"}
 
+    ctrl_tls = bool(cert and key)
+    ctrl_fp = ""
+    if ctrl_tls:
+        try:
+            _pem = pathlib.Path(cert).read_text(encoding="ascii")
+            _der = ssl.PEM_cert_to_DER_cert(_pem)
+            ctrl_fp = hashlib.sha256(_der).hexdigest()
+        except Exception:
+            ctrl_tls = False
     link_payload = {
         "v": 1,
         "ip": args.ip,
@@ -1832,6 +1845,9 @@ def run_server_mode(args):
         "k": psk,
         "t": token,
     }
+    if ctrl_tls:
+        link_payload["tls"] = 1
+        link_payload["fp"] = ctrl_fp
     if srv_ip6:
         link_payload["ip6"] = srv_ip6
     link = encode_test_link(link_payload)
@@ -2017,6 +2033,10 @@ def run_server_mode(args):
     try:
         start_udp_echo_server(args.ctrl_port, udp_stop)
         httpd = ReusableHTTPServer(("0.0.0.0", args.ctrl_port), CtrlHandler)
+        if ctrl_tls:
+            _srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            _srv_ctx.load_cert_chain(certfile=cert, keyfile=key)
+            httpd.socket = _srv_ctx.wrap_socket(httpd.socket, server_side=True)
     except OSError as exc:
         shutil.rmtree(workdir, ignore_errors=True)
         cprint(f"{RED}  Error: Cannot bind port {args.ctrl_port}: {exc}{NC}")
@@ -2056,12 +2076,32 @@ def run_server_mode(args):
 
 
 # --- Client Runner ---
-def api_call(base_url, path, token, method="GET", payload=None, timeout=45):
-    headers = {"X-DC-Token": token}
+def api_call(base_url, path, token, method="GET", payload=None, timeout=45, tls_fp=""):
+    headers = {"X-DC-Token": token, "Connection": "close"}
     data = None
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
+    if base_url.startswith("https://"):
+        parsed = urllib.parse.urlparse(base_url)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        conn = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, timeout=timeout, context=ctx)
+        try:
+            conn.connect()
+            if tls_fp:
+                got_fp = hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest()
+                if not hmac.compare_digest(got_fp, tls_fp):
+                    raise ssl.SSLError("Control channel certificate fingerprint mismatch")
+            conn.request(method, path, body=data, headers=headers)
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status >= 400:
+                raise urllib.error.HTTPError(base_url + path, resp.status, resp.reason, resp.headers, None)
+            return json.loads(body.decode("utf-8"))
+        finally:
+            conn.close()
     req = urllib.request.Request(base_url + path, data=data, headers=headers, method=method)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
@@ -2376,12 +2416,13 @@ def run_client_mode(args):
     psk = info["k"]
     token = info["t"]
     srv_ip6 = info.get("ip6", "")
-    base_url = f"http://{srv_ip}:{ctrl_port}"
+    tls_fp = info.get("fp", "") if info.get("tls") else ""
+    base_url = f"https://{srv_ip}:{ctrl_port}" if info.get("tls") else f"http://{srv_ip}:{ctrl_port}"
 
     cprint("")
     cprint(f"  Connecting to Test Server {BOLD}{srv_ip}:{ctrl_port}{NC} ...")
     try:
-        hello = api_call(base_url, "/ping", token, timeout=10)
+        hello = api_call(base_url, "/ping", token, timeout=10, tls_fp=tls_fp)
     except urllib.error.HTTPError as exc:
         cprint(f"{RED}  Control channel rejected (HTTP {exc.code}). Check that you pasted the latest Test Link.{NC}")
         sys.exit(1)
@@ -2505,6 +2546,7 @@ def run_client_mode(args):
                         "client_busy_ifaces": sorted(cli_scan["tun_names"]),
                     },
                     timeout=20,
+                    tls_fp=tls_fp,
                 )
             except Exception as exc:
                 cprint(f" {RED}FAIL{NC} (control error: {exc})")
@@ -2553,7 +2595,7 @@ def run_client_mode(args):
                 cprint(f" {RED}FAIL{NC} (client: {err})")
                 results.append({"label": label, "ok": False, "error": f"client: {err}"})
                 try:
-                    api_call(base_url, "/stop_server", token, method="POST", payload={}, timeout=10)
+                    api_call(base_url, "/stop_server", token, method="POST", payload={}, timeout=10, tls_fp=tls_fp)
                 except Exception:
                     pass
                 continue
@@ -2571,6 +2613,7 @@ def run_client_mode(args):
                         "streams": streams,
                     },
                     timeout=int(stream_secs * 3 + 55),
+                    tls_fp=tls_fp,
                 )
             except Exception as exc:
                 probe_res = {"ok": False, "error": f"probe error: {exc}"}
@@ -2582,7 +2625,7 @@ def run_client_mode(args):
 
             runner.stop()
             try:
-                api_call(base_url, "/stop_server", token, method="POST", payload={}, timeout=10)
+                api_call(base_url, "/stop_server", token, method="POST", payload={}, timeout=10, tls_fp=tls_fp)
             except Exception:
                 pass
 
@@ -2598,7 +2641,7 @@ def run_client_mode(args):
                 cprint(f" {RED}FAIL{NC} ({probe_res.get('error', 'failed')})")
 
         try:
-            api_call(base_url, "/finish", token, method="POST", payload={"results": results, "client_ip": seen_cli_ip}, timeout=15)
+            api_call(base_url, "/finish", token, method="POST", payload={"results": results, "client_ip": seen_cli_ip}, timeout=15, tls_fp=tls_fp)
         except Exception:
             pass
     except KeyboardInterrupt:

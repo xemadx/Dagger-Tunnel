@@ -1680,7 +1680,7 @@ ensure_wattun_binary() {
                 return 0
             fi
         fi
-        info "Fetching WatTunnel ${WATTUN_VERSION} binary from JohnWatsoon/WatTunnel..."
+        info "Fetching WatTunnel ${WATTUN_VERSION} binary from release..."
         tmp=$(mktemp "${BUNDLE_DIR}/.wattun.XXXXXX" 2>/dev/null || mktemp "/tmp/.wattun.XXXXXX") || error "Cannot create temp file."
         if command -v curl >/dev/null 2>&1; then
             curl --fail --silent --show-error --location --retry 3 --retry-delay 2 --connect-timeout 15 -o "$tmp" "$WATTUN_DOWNLOAD_URL" || { rm -f "$tmp"; error "Failed to download WatTunnel ${WATTUN_VERSION}."; }

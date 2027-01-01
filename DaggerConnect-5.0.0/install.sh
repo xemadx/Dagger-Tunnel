@@ -8877,6 +8877,8 @@ class FailoverDaemon:
             )
             for p in pending:
                 p.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
             if self.stop_event.is_set():
                 break
             reason = "manual SIGUSR1" if self.rank_event.is_set() else "hourly schedule"
@@ -8924,6 +8926,10 @@ class FailoverDaemon:
     def _ordered_candidates(self) -> list:
         primary = [self.backends[self.active_idx]]
         others = [b for b in self.backends if b["index"] != self.active_idx and b["up"]]
+        if self.mode == "smart":
+            others.sort(key=lambda x: (-(x["score"] or 0.0), x["rtt_ms"] or 99999.0, x["index"]))
+        elif self.mode == "lowest_latency":
+            others.sort(key=lambda x: (x["rtt_ms"] if x["rtt_ms"] is not None else 99999.0, x["index"]))
         rest = [b for b in self.backends if b["index"] != self.active_idx and not b["up"]]
         return primary + others + rest
 
@@ -8935,7 +8941,7 @@ class FailoverDaemon:
                     asyncio.open_connection(b["host"], b["port"]),
                     timeout=3.0,
                 )
-                if b["index"] != self.active_idx and self.mode == "ordered" and not self.backends[self.active_idx]["up"]:
+                if b["index"] != self.active_idx and not self.backends[self.active_idx]["up"]:
                     self._switch(b["index"], "in-flight fallback")
                 break
             except Exception:
@@ -9116,6 +9122,8 @@ print(f"  Listen   : {d.get('listen')}  |  Mode: {d.get('mode')}  |  Probe: {d.g
 print(f"  Active   : #{d.get('active_index',0)+1} {d.get('active_label')}  |  Switches: {d.get('total_switches',0)}")
 if d.get("last_switch_at"):
     print(f"  Last Sw  : {d.get('last_switch_at')} ({d.get('last_switch_reason')})")
+if d.get("mode") == "smart" and d.get("next_rank_at"):
+    print(f"  Next Rank: {d.get('next_rank_at')} (every {int(d.get('rank_interval_sec',3600))}s)")
 for b in d.get("backends", []):
     mark = "ACTIVE" if b["index"] == d.get("active_index") else ("UP" if b["up"] else "DOWN")
     rtt = f"{b['rtt_ms']}ms" if b.get("rtt_ms") is not None else "-"
@@ -9134,6 +9142,51 @@ PY
     [ "$found" -eq 1 ] || info "No failover watchdogs configured."
 }
 
+failover_enable() {
+    local name="$1"
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$ ]] || error "Invalid failover name: ${name}"
+    local unit="dagger-failover-${name}.service"
+    [ -f "${SYSTEMD_DIR}/${unit}" ] || error "Failover '${name}' not found."
+    systemctl enable --now "$unit" >/dev/null 2>&1 || error "Failed to enable ${unit}."
+    sleep 1
+    systemctl is-active --quiet "$unit" && ok "Failover enabled & active: ${name}" || warn "${unit} is not active yet."
+}
+
+failover_disable() {
+    local name="$1"
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$ ]] || error "Invalid failover name: ${name}"
+    local unit="dagger-failover-${name}.service"
+    [ -f "${SYSTEMD_DIR}/${unit}" ] || error "Failover '${name}' not found."
+    systemctl disable --now "$unit" >/dev/null 2>&1 || error "Failed to disable ${unit}."
+    ok "Failover disabled & stopped: ${name} (config kept; use enable to turn back on)"
+}
+
+failover_set_mode() {
+    local name="$1" new_mode="$2"
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$ ]] || error "Invalid failover name: ${name}"
+    [ "$new_mode" = "smart" ] || [ "$new_mode" = "ordered" ] || [ "$new_mode" = "lowest_latency" ] || error "Mode must be smart, ordered, or lowest_latency."
+    local cfg="${CONFIG_DIR}/failover-${name}.json"
+    local unit="dagger-failover-${name}.service"
+    [ -f "$cfg" ] || error "Failover config not found: ${cfg}"
+    python3 - "$cfg" "$new_mode" <<'PY'
+import json, os, sys
+p, mode = sys.argv[1], sys.argv[2]
+d = json.load(open(p, encoding="utf-8"))
+d["mode"] = mode
+tmp = p + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(d, f, indent=2)
+    f.write("\n")
+os.chmod(tmp, 0o600)
+os.replace(tmp, p)
+PY
+    if systemctl is-active --quiet "$unit"; then
+        systemctl restart "$unit"
+        sleep 1
+    fi
+    ok "Failover '${name}' mode set to: ${new_mode}"
+}
+
 failover_remove() {
     local name="$1"
     [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$ ]] || error "Invalid failover name: ${name}"
@@ -9150,8 +9203,20 @@ failover_cli() {
     case "$action" in
         list|status) failover_status "${1:-}" ;;
         create)
-            [ "$#" -ge 3 ] || error "Usage: dagger --failover create <name> <listen_port> <label=host:port,...> [ordered|lowest_latency] [interval_s] [down_after] [up_after] [failback_s] [tg_token] [tg_chat] [e2e|echo|tcp] [expect] [timeout_s]"
+            [ "$#" -ge 3 ] || error "Usage: dagger --failover create <name> <listen_port> <label=host:port,...> [smart|ordered|lowest_latency] [interval_s] [down_after] [up_after] [failback_s] [tg_token] [tg_chat] [e2e|echo|tcp] [expect] [timeout_s] [rank_s] [probes] [speed_kb]"
             failover_create "$@"
+            ;;
+        enable|on|start)
+            [ -n "${1:-}" ] || error "Usage: dagger --failover enable <name>"
+            failover_enable "$1"
+            ;;
+        disable|off|stop)
+            [ -n "${1:-}" ] || error "Usage: dagger --failover disable <name>"
+            failover_disable "$1"
+            ;;
+        set-mode|mode)
+            [ "$#" -ge 2 ] || error "Usage: dagger --failover set-mode <name> <smart|ordered|lowest_latency>"
+            failover_set_mode "$1" "$2"
             ;;
         rank)
             [ -n "${1:-}" ] || error "Usage: dagger --failover rank <name>"
@@ -9165,44 +9230,70 @@ failover_cli() {
             failover_remove "$1"
             ;;
         setup) failover_menu ;;
-        *) error "Unknown failover action: ${action} (use status|list|create|remove|setup)" ;;
+        *) error "Unknown failover action: ${action} (use status|list|rank|enable|disable|set-mode|create|remove|setup)" ;;
     esac
 }
 
 failover_menu() {
-    hr "Automatic Failover Watchdog"
+    hr "Smart Auto-Rank & Failover Watchdog"
     failover_status
     echo ""
-    ui_box_top "Failover Menu" "1-3 or 0"
-    ui_box_line "  ${C_GOLD}1)${NC} ${C_WHITE}Create Failover${NC}  ${C_MUTED}(Primary -> Backup ports)${NC}"
+    ui_box_top "Failover Menu" "1-7 or 0"
+    ui_box_line "  ${C_GOLD}1)${NC} ${C_WHITE}Create Failover${NC}     ${C_MUTED}(smart / ordered / lowest_latency)${NC}"
     ui_box_line "  ${C_GOLD}2)${NC} ${C_WHITE}Refresh Status${NC}"
-    ui_box_line "  ${C_GOLD}3)${NC} ${C_WHITE}Remove Failover${NC}"
+    ui_box_line "  ${C_GOLD}3)${NC} ${C_WHITE}Re-Rank Now${NC}         ${C_ACCENT}(Smart quality scan)${NC}"
+    ui_box_line "  ${C_GOLD}4)${NC} ${C_WHITE}Switch Mode${NC}         ${C_MUTED}(smart / ordered / lowest_latency)${NC}"
+    ui_box_line "  ${C_GOLD}5)${NC} ${C_WHITE}Enable / Start${NC}      ${C_OK}(Turn ON)${NC}"
+    ui_box_line "  ${C_GOLD}6)${NC} ${C_WHITE}Disable / Stop${NC}      ${C_WARN}(Turn OFF, keep config)${NC}"
+    ui_box_line "  ${C_GOLD}7)${NC} ${C_WHITE}Remove Failover${NC}     ${C_ERR}(Delete config)${NC}"
     ui_box_line "  ${C_MUTED}0) Back${NC}"
     ui_box_bottom
     echo ""
     local fc
-    ask fc "Choice" "1"
+    ask fc "Choice" "2"
     case "$fc" in
         1)
-            local fn fp fb fm fi fd fu ff ftt ftc fpm
+            local fn fp fb fm fi fd fu ff ftt ftc fpm fri
             ask fn "Failover name (e.g. main)" "main"
             ask_free_port fp "Public failover listen port (users connect here)" 2090 1 65535 normal
             info "Enter backends in priority order, comma-separated."
-            info "Example: gre2073=127.0.0.1:2073,icmp2053=127.0.0.1:2053"
+            info "Example: gre2073=127.0.0.1:2073,ipip2074=127.0.0.1:2074,icmp2053=127.0.0.1:2053"
             ask_required fb "Backends"
             ask fm "Mode (smart / ordered / lowest_latency)" "smart"
             ask fpm "Probe mode (e2e=anti-DPI / echo / tcp)" "e2e"
-            ask fi "Probe interval seconds" "5"
+            ask fi "Health probe interval seconds" "5"
             ask fd "Fail count before switch (down_after)" "2"
             ask fu "Pass count before UP (up_after)" "2"
-            ask ff "Failback cooldown seconds" "15"
+            ask ff "Failback cooldown seconds" "30"
+            ask fri "Smart re-rank interval seconds (3600 = 1h)" "3600"
             ask ftt "Optional Telegram bot token (blank = off)" ""
             ftc=""
             [ -n "$ftt" ] && ask ftc "Telegram chat ID" ""
-            failover_create "$fn" "$fp" "$fb" "$fm" "$fi" "$fd" "$fu" "$ff" "$ftt" "$ftc" "$fpm"
+            failover_create "$fn" "$fp" "$fb" "$fm" "$fi" "$fd" "$fu" "$ff" "$ftt" "$ftc" "$fpm" "" "2.5" "$fri" "5" "0"
             ;;
         2) failover_status ;;
         3)
+            local rn
+            ask rn "Failover name to re-rank" "main"
+            failover_cli rank "$rn"
+            ;;
+        4)
+            local mn mm
+            ask mn "Failover name" "main"
+            ask mm "New mode (smart / ordered / lowest_latency)" "smart"
+            failover_set_mode "$mn" "$mm"
+            ;;
+        5)
+            local en
+            ask en "Failover name to enable" "main"
+            failover_enable "$en"
+            ;;
+        6)
+            local dn
+            ask dn "Failover name to disable" "main"
+            failover_disable "$dn"
+            ;;
+        7)
             local rn
             ask_required rn "Failover name to remove"
             failover_remove "$rn"
@@ -9338,7 +9429,7 @@ Commands:
   --backup                Create backup archive in /root/dagger-backups/
   --restore [archive]     Restore backup archive and reload systemd
   --mss-clamp [on|off|status]  Manage TCPMSS clamp-to-pmtu iptables rules
-  --failover [status|rank|create|remove|setup]  Manage smart auto-rank & failover
+  --failover [status|rank|enable|disable|set-mode|create|remove|setup]
   -v, --version           Show panel & bundled component versions
   -h, --help              Show this help message
 EOF

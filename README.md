@@ -39,16 +39,31 @@ dagger
 - `wattunnel-src/`: سورس کامل **Go** ابزار **WatTunnel v5.0.2** (لایسنس MIT، منبع اصلی: [JohnWatsoon/WatTunnel](https://github.com/JohnWatsoon/WatTunnel))
 - `.github/workflows/build-wattun.yml`: ورک‌فلوی GitHub Actions برای کامپایل استاتیک `wattun-linux-amd64` و `wattun-wprobe-linux-amd64` و انتشار خودکار در Releases همین مخزن (`wattun-v5.0.2`)
 
-### پشتیبانی کامل از WatTunnel v5.0.2 (گزینه `15` + اسکنر `30 پروتکل`)
+### پشتیبانی کامل از WatTunnel v5.0.2 (گزینه `15` + اسکنر `36 پروتکل`)
 
 گزینه **`15) wattun`** به منوی انتخاب ترنسپورت اضافه شده است و به‌صورت پیش‌فرض باینری کامپایل‌شده از همین مخزن (`releases/download/wattun-v5.0.2/wattun-linux-amd64`) را با بررسی چک‌سام `SHA-256` دانلود و اجرا می‌کند:
 - دانلود خودکار و ایمن باینری `wattun-linux-amd64` در `/usr/local/bin/wattun` (در صورت نبودن فایل لوکال)
 - پشتیبانی از حامل‌های لایه ۳ (`ipip`، `gre`، `sit`، `xfrm-ipsec`، `icmp`) و حامل‌های پورت‌دار (`srtp-direct`، `tcp`، `wss`، `tls` و bonding دلخواه مثل `icmp+ipip`)
 - پشتیبانی از `fec: auto|off`، hot-reload لیست `ports:` و جفت‌سازی یک‌دستوره با لینک `dc-pair://`
 - نمایش وضعیت `WatTun` در بنر پنل و تشخیص کامل سرویس‌های `wattun/<carrier>` در لیست سرویس‌ها
-- **ادغام در اسکنر (`[11] Tunnel Tester`):** بنچمارک مستقیم 10 حامل کلیدی WatTunnel (`ipip`، `gre`، `sit`، `xfrm-ipsec`، `icmp`، `srtp-direct`، `tcp`، `tls`، `wss`، `grpc`) کنار 20 پروتکل DaggerConnect، با امکان استقرار فوری برنده و تولید لینک `dc-pair://`
+- **ادغام در اسکنر (`[11] Tunnel Tester`):** بنچمارک مستقیم 36 پروتکل (DaggerConnect، WatTunnel و GOST) با امکان استقرار فوری برنده و تولید لینک `dc-pair://`
 - **قابلیت‌های پیشرفته کامل:** `reverse`، `bonding` (`+`) و `bond-mode` (`balanced`/`active-backup`/`replicate`/`adaptive`)، `mtu`، `batch`، `ping-every`، `metrics`، `hdr-mask`، `tcp-mimic`، `fake-sni` + `fake-mode`، `udp-hop`، `udp-dns`، `sessions`، `conns`، `state-dir` و `limits:`
 - **قابلیت میزبانی اختصاصی:** تغییر منبع دانلود با متغیر `DAGGER_WATTUN_URL` (و لایسنس MIT)
+
+### پشتیبانی از GOST v3 (گزینه `16` ترنسپورت)
+
+گزینه **`16) gost`** امکان ساخت تانل‌های رله با پروتکل‌های `h2`، `mtls`، `tls`، `wss`، `mwss`، `grpc` (و `h2c`/`ws` بدون رمزنگاری همراه با هشدار امنیتی) را در دو حالت **Forward** و **Reverse** فراهم می‌کند:
+- دانلود و صحت‌سنجی `SHA-256` باینری رسمی `gost` در `/usr/local/bin/gost`
+- نمایش وضعیت `GOST` در بنر و پشتیبانی در اسکنر `[11]` و لینک جفت‌سازی `dc-pair://`
+- توجه امنیتی: به دلیل گواهی self-signed پیش‌فرض، مقدار `tls.secure: false` در فایل کانفیگ قرار می‌گیرد؛ در محیط‌های حساس می‌توانید گواهی یا CA را در YAML پین کنید.
+
+### فایلوور هوشمند و واچ‌داگ خودکار (`[17] Auto Failover` / `dagger --failover`)
+
+گزینه **`[17] Auto Failover`** یک پروکسی و واچ‌داگ سبک مبتنی بر Python `asyncio` را مدیریت می‌کند:
+- **حالت‌ها:** `smart` (رتبه‌بندی دوره‌ای بر اساس RTT، jitter، packet loss و micro-speed اختیاری)، `ordered` (اولویت‌بندی ثابت با failback) و `lowest_latency`
+- **پروب ضد بلک‌هول DPI:** `e2e` (بررسی رفت‌وبرگشت واقعی، با پشتیبانی از `probe_expect` اختیاری)، `echo` و `tcp`
+- **مدیریت از CLI:** `dagger --failover [status|list|rank|enable|disable|set-mode|create|remove|setup]`
+- **اعلان تلگرام (اختیاری):** با متغیرهای محیطی `DAGGER_TG_TOKEN` و `DAGGER_TG_CHAT` (توصیه‌شده به جای آرگومان CLI)
 
 ### بهینه‌سازی سرور (گزینه `13` / `dagger --optimize`)
 

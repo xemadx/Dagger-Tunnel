@@ -1252,6 +1252,12 @@ show_firewall_note() {
             else
                 echo -e "  ${DIM}Firewall: raw IP carrier (${WATTUN_CARRIER}) needs no TCP/UDP tunnel port.${NC}"
             fi ;;
+        gost)
+            if [ "${GOST_REVERSE:-false}" = "true" ]; then
+                echo -e "  ${YELLOW}Firewall (reverse mode): allow port ${port} on the Entry server for GOST (${GOST_TRANSPORT}).${NC}"
+            else
+                echo -e "  ${YELLOW}Firewall: allow mapped inbound ports (${GOST_PORT_SPECS:-see config}) on Entry; allow port ${port} on Exit for GOST (${GOST_TRANSPORT}).${NC}"
+            fi ;;
     esac
 }
 
@@ -1654,6 +1660,8 @@ if os.path.isdir(cfg_dir):
         if fn.endswith(".json"):
             try:
                 doc = json.loads(txt)
+                if "listen_port" in doc:
+                    add_port(doc.get("listen_port"))
                 for m in (doc.get("maps") or []):
                     bind = str(m.get("bind", ""))
                     if ":" in bind:
@@ -1668,6 +1676,8 @@ if os.path.isdir(cfg_dir):
             for m in re.finditer(r'(?m)^\s*-\s*([0-9]{1,5})(?::[0-9]{1,5})?(?:/(?:tcp|udp|both))?\s*$', txt):
                 add_port(m.group(1))
             for m in re.finditer(r'(?m)^listen(?:-[a-z0-9-]+)?:\s*["\x27]?:([0-9]{1,5})["\x27]?', txt):
+                add_port(m.group(1))
+            for m in re.finditer(r'(?m)^\s+addr:\s*["\x27]?(?:0\.0\.0\.0|\*|\[::\])?:([0-9]{1,5})["\x27]?\s*$', txt):
                 add_port(m.group(1))
 
 # Keep only ports inside the ephemeral range or well-known service bands (>= 1024)
@@ -1891,7 +1901,7 @@ health_check() {
             warn "Checksum mismatch detected in ${BUNDLE_DIR} — run option [12] Update Panel & Core."
         fi
     fi
-    for _b in "$LAUNCHER:DaggerLauncher" "$WATTUN_BIN:WatTunnel" "$GOST_BIN:GOST" "$PAQET_BIN:quantom-paqet-x"; do
+    for _b in "$LAUNCHER:DaggerLauncher" "$WATTUN_BIN:WatTunnel" "$GOST_BIN:GOST" "$PAQET_BIN:quantom-paqet-x" "$FAILOVER_SCRIPT:FailoverWatchdog"; do
         local _bp="${_b%%:*}" _bn="${_b##*:}"
         if [ -x "$_bp" ]; then
             ok "${_bn}: installed (${_bp})"
@@ -1944,8 +1954,8 @@ health_check() {
                 days_left=$(python3 - "$end_s" <<'PY' 2>/dev/null || echo "?"
 import datetime, sys
 try:
-    dt = datetime.datetime.strptime(" ".join(sys.argv[1].split()), "%b %d %H:%M:%S %Y %Z")
-    print((dt - datetime.datetime.utcnow()).days)
+    dt = datetime.datetime.strptime(" ".join(sys.argv[1].split()), "%b %d %H:%M:%S %Y %Z").replace(tzinfo=datetime.timezone.utc)
+    print((dt - datetime.datetime.now(datetime.timezone.utc)).days)
 except Exception:
     print("?")
 PY
@@ -2012,6 +2022,8 @@ backup_create() {
     local -a items=()
     [ -d "$CONFIG_DIR" ] && items+=("$CONFIG_DIR")
     [ -d "$TLS_DIR" ] && items+=("$TLS_DIR")
+    [ -f "$FAILOVER_SCRIPT" ] && items+=("$FAILOVER_SCRIPT")
+    [ -d "$FAILOVER_STATE_DIR" ] && items+=("$FAILOVER_STATE_DIR")
     local svc
     while IFS= read -r svc; do
         [ -f "${SYSTEMD_DIR}/${svc}" ] && items+=("${SYSTEMD_DIR}/${svc}")
@@ -2382,9 +2394,11 @@ gost_validate_transport() {
 }
 
 ensure_gost_binary() {
-    local tmp actual ext_dir found
+    local tmp actual ext_dir found gost_ver_re
     if [ -x "$GOST_BIN" ]; then
-        if "$GOST_BIN" -V 2>&1 | grep -q "${GOST_VERSION#v}"; then
+        gost_ver_re="${GOST_VERSION#v}"
+        gost_ver_re="${gost_ver_re//./\\.}"
+        if "$GOST_BIN" -V 2>&1 | grep -qE "(^|[^0-9.])${gost_ver_re}([^0-9.]|$)"; then
             ok "GOST ready: ${GOST_BIN} (${GOST_VERSION})"
             return 0
         fi
@@ -2461,31 +2475,30 @@ ask_gost_settings() {
         GOST_UDP="false"
     fi
     if [ "$GOST_TRANSPORT" != "h2c" ] && [ "$GOST_TRANSPORT" != "ws" ]; then
+        warn "GOST uses self-signed certificates (tls.secure: false); peer cert verification is skipped unless you pin a CA/cert in the YAML."
         ask GOST_SNI "Optional TLS SNI (blank = auto)" ""
     else
+        warn "Plaintext transport (${GOST_TRANSPORT}) has NO TLS encryption — traffic is exposed to DPI/MITM!"
         GOST_SNI=""
     fi
 }
 
 _gost_normalize_ports() {
-    python3 - "$@" <<'PY'
-import sys
-out = []
-for raw in sys.argv[1:]:
-    s = raw.strip()
-    if not s:
-        continue
-    if "=" in s:
-        l, r = s.split("=", 1)
-    elif ":" in s:
-        l, r = s.split(":", 1)
-    else:
-        l, r = s, s
-    l, r = int(l.strip()), int(r.strip())
-    assert 1 <= l <= 65535 and 1 <= r <= 65535
-    out.append(f"{l}:{r}")
-print(",".join(out))
-PY
+    local raw norm parsed ptype pbind ptarget
+    local -a out=()
+    for raw in "$@"; do
+        raw="${raw#"${raw%%[![:space:]]*}"}"
+        raw="${raw%"${raw##*[![:space:]]}"}"
+        [ -z "$raw" ] && continue
+        # Convert host:target syntax to parse_port_entry's bind=target syntax.
+        norm="${raw/:/=}"
+        parsed=$(parse_port_entry "$norm") || return 1
+        IFS='|' read -r ptype pbind ptarget <<< "$parsed"
+        out+=("${pbind}:${ptarget}")
+    done
+    [ "${#out[@]}" -gt 0 ] || return 1
+    local IFS=','
+    printf '%s\n' "${out[*]}"
 }
 
 # DaggerConnect Server (Entry/Iran) -> GOST
@@ -2511,17 +2524,39 @@ port = int(e["GS_PORT"])
 sni = e.get("GS_SNI", "").strip()
 is_tls = tr not in ("h2c", "ws")
 
+def fmt_hp(host, p):
+    h = host.strip()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    return f"[{h}]:{p}" if ":" in h else f"{h}:{p}"
+
 def parse_ports(s):
     out = []
     for item in s.split(","):
         item = item.strip()
         if not item:
             continue
-        l, r = item.split(":", 1)
-        out.append((int(l), int(r)))
+        if "/" in item:
+            item, proto = item.rsplit("/", 1)
+            if proto.strip().lower() not in ("tcp", "udp", "both", "any"):
+                raise ValueError(f"Unsupported port proto: {proto}")
+        if "=" in item:
+            l, r = item.split("=", 1)
+        elif ":" in item:
+            l, r = item.split(":", 1)
+        else:
+            l, r = item, item
+        li, ri = int(l.strip()), int(r.strip())
+        if not (1 <= li <= 65535 and 1 <= ri <= 65535):
+            raise ValueError(f"Port out of range: {li}:{ri}")
+        out.append((li, ri))
     return out
 
-lines = [f'# DaggerConnect gost | profile_id: {e["GS_PID"]} | tr: {tr} | rev: {str(rev).lower()} | udp: {str(udp).lower()}']
+lines = [
+    f'# DaggerConnect gost | profile_id: {e["GS_PID"]} | tr: {tr} | rev: {str(rev).lower()} | udp: {str(udp).lower()}',
+    "log:",
+    "  level: warn",
+]
 if rev:
     lines += [
         "services:",
@@ -2574,7 +2609,7 @@ else:
         "      - name: hop-exit",
         "        nodes:",
         "          - name: exit",
-        f'            addr: "{peer}:{port}"',
+        f'            addr: "{fmt_hp(peer, port)}"',
         "            connector:",
         "              type: relay",
         "              auth:",
@@ -2587,11 +2622,13 @@ else:
         lines += [
             "              tls:",
             f"                serverName: {json.dumps(sni)}",
+            "                # Self-signed compatibility; pin CA/cert if required.",
             "                secure: false",
         ]
     elif is_tls:
         lines += [
             "              tls:",
+            "                # Self-signed compatibility; pin CA/cert if required.",
             "                secure: false",
         ]
 open(sys.argv[1], "w", encoding="utf-8").write("\n".join(lines) + "\n")
@@ -2617,17 +2654,39 @@ port = int(e["GS_PORT"])
 sni = e.get("GS_SNI", "").strip()
 is_tls = tr not in ("h2c", "ws")
 
+def fmt_hp(host, p):
+    h = host.strip()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    return f"[{h}]:{p}" if ":" in h else f"{h}:{p}"
+
 def parse_ports(s):
     out = []
     for item in s.split(","):
         item = item.strip()
         if not item:
             continue
-        l, r = item.split(":", 1)
-        out.append((int(l), int(r)))
+        if "/" in item:
+            item, proto = item.rsplit("/", 1)
+            if proto.strip().lower() not in ("tcp", "udp", "both", "any"):
+                raise ValueError(f"Unsupported port proto: {proto}")
+        if "=" in item:
+            l, r = item.split("=", 1)
+        elif ":" in item:
+            l, r = item.split(":", 1)
+        else:
+            l, r = item, item
+        li, ri = int(l.strip()), int(r.strip())
+        if not (1 <= li <= 65535 and 1 <= ri <= 65535):
+            raise ValueError(f"Port out of range: {li}:{ri}")
+        out.append((li, ri))
     return out
 
-lines = [f'# DaggerConnect gost | profile_id: {e["GS_PID"]} | tr: {tr} | rev: {str(rev).lower()} | udp: {str(udp).lower()}']
+lines = [
+    f'# DaggerConnect gost | profile_id: {e["GS_PID"]} | tr: {tr} | rev: {str(rev).lower()} | udp: {str(udp).lower()}',
+    "log:",
+    "  level: warn",
+]
 if rev:
     ports = parse_ports(e.get("GS_PORTS", ""))
     lines.append("services:")
@@ -2666,7 +2725,7 @@ if rev:
         "      - name: hop-entry",
         "        nodes:",
         "          - name: entry",
-        f'            addr: "{entry}:{port}"',
+        f'            addr: "{fmt_hp(entry, port)}"',
         "            connector:",
         "              type: relay",
         "              auth:",
@@ -2679,11 +2738,13 @@ if rev:
         lines += [
             "              tls:",
             f"                serverName: {json.dumps(sni)}",
+            "                # Self-signed compatibility; pin CA/cert if required.",
             "                secure: false",
         ]
     elif is_tls:
         lines += [
             "              tls:",
+            "                # Self-signed compatibility; pin CA/cert if required.",
             "                secure: false",
         ]
 else:
@@ -2797,10 +2858,33 @@ update_panel() {
         download_latest_launcher >/dev/null 2>&1 || true
     fi
 
+    local old_fo="" new_fo=""
+    if [ -f "$FAILOVER_SCRIPT" ] || compgen -G "${CONFIG_DIR}/failover-*.json" >/dev/null 2>&1; then
+        [ -f "$FAILOVER_SCRIPT" ] && old_fo=$(sha256sum "$FAILOVER_SCRIPT" 2>/dev/null | awk '{print $1}')
+        if bash -c 'source "$1" && install_failover_script' _ "$BUNDLE_DIR/install.sh"; then
+            new_fo=$(sha256sum "$FAILOVER_SCRIPT" 2>/dev/null | awk '{print $1}')
+            if [ "$old_fo" != "$new_fo" ]; then
+                ok "Failover watchdog script updated: ${FAILOVER_SCRIPT}"
+                local -a fo_running=()
+                local fo_svc
+                for fo_svc in "${SYSTEMD_DIR}"/dagger-failover-*.service; do
+                    [ -f "$fo_svc" ] || continue
+                    fo_svc=$(basename "$fo_svc")
+                    systemctl is-active --quiet "$fo_svc" && fo_running+=("$fo_svc")
+                done
+                if [ "${#fo_running[@]}" -gt 0 ]; then
+                    info "Restart running failover service(s) to apply update: systemctl restart ${fo_running[*]}"
+                fi
+            fi
+        else
+            warn "Could not refresh ${FAILOVER_SCRIPT}."
+        fi
+    fi
+
     [ -f "$BUNDLE_DIR/install.sh" ] && new_inst=$(sha256sum "$BUNDLE_DIR/install.sh" 2>/dev/null | awk '{print $1}')
     [ -f "$BUNDLE_DIR/SHA256SUMS" ] && new_sums=$(sha256sum "$BUNDLE_DIR/SHA256SUMS" 2>/dev/null | awk '{print $1}')
 
-    if [ "$old_inst" != "$new_inst" ] || [ "$old_sums" != "$new_sums" ]; then
+    if [ "$old_inst" != "$new_inst" ] || [ "$old_sums" != "$new_sums" ] || [ "$old_fo" != "$new_fo" ]; then
         echo ""
         ok "Dagger Tunnel updated to the latest version!"
         info "Reloading into the updated panel..."
@@ -5323,9 +5407,16 @@ PY
             fi
         elif [ "$TRANSPORT" = "gost" ]; then
             if ! python3 - "$CONFIG" <<'PY' >/dev/null 2>&1
-import sys
+import re, sys
 txt = open(sys.argv[1], encoding="utf-8").read()
-assert txt.strip() and "\t" not in txt and "services:" in txt
+assert txt.strip() and "\t" not in txt
+assert re.search(r"(?m)^services:\s*$", txt)
+assert re.search(r'(?m)^\s+addr:\s*"[^"]+"', txt)
+assert re.search(r"(?m)^\s+handler:\s*$", txt)
+assert re.search(r"(?m)^\s+listener:\s*$", txt)
+if any(k in txt for k in ("fwd-tcp-", "fwd-udp-", "rev-tcp-", "rev-udp-")):
+    assert re.search(r"(?m)^chains:\s*$", txt)
+assert re.search(r"(?m)^\s+password:\s*", txt)
 PY
             then
                 if [ -f "${CONFIG}.prev" ]; then
@@ -5585,13 +5676,17 @@ show_install_result() {
 }
 
 list_services() {
-    local found=()
+    local found=() cfg name
     for cfg in "${CONFIG_DIR}"/*.json "${CONFIG_DIR}"/*.yaml; do
         [ -f "$cfg" ] || continue
-        local name
         name=$(basename "$cfg")
         name="${name%.*}"
-        [ -f "${SYSTEMD_DIR}/${name}.service" ] && found+=("${name}.service")
+        if [[ "$name" == failover-* ]]; then
+            local fo_name="${name#failover-}"
+            [ -f "${SYSTEMD_DIR}/dagger-failover-${fo_name}.service" ] && found+=("dagger-failover-${fo_name}.service")
+        elif [ -f "${SYSTEMD_DIR}/${name}.service" ]; then
+            found+=("${name}.service")
+        fi
     done
     [ ${#found[@]} -eq 0 ] && return 0
     printf '%s\n' "${found[@]}" | sort -u
@@ -5899,7 +5994,7 @@ install_server() {
     ask_ports
     echo ""
 
-    if [ "$TRANSPORT" != "wattun" ]; then
+    if [ "$TRANSPORT" != "wattun" ] && [ "$TRANSPORT" != "gost" ]; then
         ask_socks5
         echo ""
     else
@@ -6365,6 +6460,14 @@ install_client() {
             ui_box_kv "Listener" "raw IP (${WATTUN_CARRIER})" "$C_GOLD" 13
         fi
         ui_box_kv "Allowlist" "${WATTUN_ALLOW_PORTS:-any port}" "$C_WHITE" 13
+    elif [ "$TRANSPORT" = "gost" ]; then
+        ui_box_kv "GOST" "${GOST_TRANSPORT} | rev=${GOST_REVERSE:-false} | udp=${GOST_UDP:-false}" "$C_ACCENT" 13
+        if [ "${GOST_REVERSE:-false}" = "true" ]; then
+            ui_box_kv "Reverse Peer" "${SERVER_IP}:${SERVER_PORT}" "$C_GOLD" 13
+            ui_box_kv "Mapped" "${GOST_PORT_SPECS:-none}" "$C_WHITE" 13
+        else
+            ui_box_kv "Listener" "0.0.0.0:${SERVER_PORT}" "$C_GOLD" 13
+        fi
     elif [ "$TRANSPORT" = "quantom-paqet-x" ]; then
         ui_box_kv "Listener" "0.0.0.0:${SERVER_PORT} (${PAQET_IFACE} ${PAQET_LOCAL_IP})" "$C_ACCENT" 13
         ui_box_kv "GW MAC" "${PAQET_ROUTER_MAC}" "$C_GOLD" 13
@@ -6400,6 +6503,13 @@ install_client() {
 
 get_service_config_path() {
     local svc_name="${1%.service}" cfg=""
+    if [[ "$svc_name" == dagger-failover-* ]]; then
+        local fo_name="${svc_name#dagger-failover-}"
+        if [ -f "${CONFIG_DIR}/failover-${fo_name}.json" ]; then
+            printf '%s\n' "${CONFIG_DIR}/failover-${fo_name}.json"
+            return 0
+        fi
+    fi
     cfg=$(sed -n 's/^ExecStart=.* -c\(onfig\)\? //p' "${SYSTEMD_DIR}/${svc_name}.service" 2>/dev/null | head -1)
     cfg="${cfg#"${cfg%%[![:space:]]*}"}"
     cfg="${cfg%"${cfg##*[![:space:]]}"}"
@@ -6693,6 +6803,11 @@ def inspect_one(cfg_path, unit_path):
                 return "-", "invalid-json", "-"
 
     if parsed_json is not None:
+        if "backends" in parsed_json and "listen_port" in parsed_json:
+            fo_mode = str(parsed_json.get("mode", "ordered"))
+            fo_port = parsed_json.get("listen_port", "-")
+            fo_cnt = len(parsed_json.get("backends") or [])
+            return "watch", f"failover/{fo_mode}", f"0.0.0.0:{fo_port} ({fo_cnt}x)"
         return extract_dc_meta(parsed_json)
 
     parsed_yaml = None
@@ -6744,9 +6859,14 @@ def inspect_one(cfg_path, unit_path):
         g_rv = (m_rv.group(1) == "true") if m_rv else False
         transport = f"gost/{g_tr}" + (" (rev)" if g_rv else "")
         role = "server" if ("fwd-tcp-" in text or "bind: true" in text) else "client"
-        m_ep = re.search(r'addr:\s*"([^"]+)"', text)
-        if m_ep:
-            endpoint = m_ep.group(1)
+        chain_idx = text.find("\nchains:")
+        m_peer = re.search(r'addr:\s*"([^"]+)"', text[chain_idx:]) if chain_idx != -1 else None
+        if m_peer:
+            endpoint = f"-> {m_peer.group(1)}"
+        else:
+            m_ep = re.search(r'(?ms)^services:.*?^\s+addr:\s*"([^"]+)"', text)
+            if m_ep:
+                endpoint = f"listen {m_ep.group(1)}"
     elif (
         "DaggerConnect wattun" in text
         or "DaggerConnect-wattun" in unit_txt
@@ -6822,8 +6942,6 @@ svc="${1:-}"
 svc="${svc%.service}"
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 systemctl stop "${svc}.service" >/dev/null 2>&1 || true
-sync >/dev/null 2>&1 || true
-[ -w /proc/sys/vm/drop_caches ] && printf '3\n' > /proc/sys/vm/drop_caches 2>/dev/null || true
 ip route flush cache >/dev/null 2>&1 || true
 sleep 1
 systemctl start "${svc}.service" >/dev/null 2>&1 || systemctl restart "${svc}.service" >/dev/null 2>&1
@@ -6844,10 +6962,11 @@ ensure_cron_daemon() {
 }
 
 get_service_cron_hours() {
-    local svc_name="${1%.service}" existing line expr
+    local svc_name="${1%.service}" existing line expr svc_re
     command -v crontab >/dev/null 2>&1 || { printf '0\n'; return 0; }
+    svc_re=$(printf '%s' "$svc_name" | sed 's/[][\.^$*+?(){}|]/\\&/g')
     existing=$(crontab -l 2>/dev/null || true)
-    line=$(printf '%s\n' "$existing" | grep -E "# daggerconnect:${svc_name}([[:space:]]|$)" | head -1 || true)
+    line=$(printf '%s\n' "$existing" | grep -E "# daggerconnect:${svc_re}([[:space:]]|$)" | head -1 || true)
     if [ -z "$line" ]; then
         printf '0\n'
         return 0
@@ -6862,12 +6981,13 @@ get_service_cron_hours() {
 }
 
 set_service_cron_restart() {
-    local svc_name="${1%.service}" hours="${2:-0}" existing filtered cron_expr
+    local svc_name="${1%.service}" hours="${2:-0}" existing filtered cron_expr svc_re
+    svc_re=$(printf '%s' "$svc_name" | sed 's/[][\.^$*+?(){}|]/\\&/g')
     if [ "$hours" -le 0 ] 2>/dev/null; then
         command -v crontab >/dev/null 2>&1 || return 0
         existing=$(crontab -l 2>/dev/null || true)
         [ -n "$existing" ] || return 0
-        filtered=$(printf '%s\n' "$existing" | grep -vE "# daggerconnect:${svc_name}([[:space:]]|$)" || true)
+        filtered=$(printf '%s\n' "$existing" | grep -vE "# daggerconnect:${svc_re}([[:space:]]|$)" || true)
         if [ -z "$(printf '%s\n' "$filtered" | tr -d '[:space:]')" ]; then
             crontab -r >/dev/null 2>&1 || true
         else
@@ -6889,7 +7009,7 @@ set_service_cron_restart() {
     fi
 
     existing=$(crontab -l 2>/dev/null || true)
-    filtered=$(printf '%s\n' "$existing" | grep -vE "# daggerconnect:${svc_name}([[:space:]]|$)" || true)
+    filtered=$(printf '%s\n' "$existing" | grep -vE "# daggerconnect:${svc_re}([[:space:]]|$)" || true)
     {
         [ -n "$filtered" ] && printf '%s\n' "$filtered"
         printf '%s %s %s # daggerconnect:%s\n' "$cron_expr" "$CRON_RESTART_HELPER" "$svc_name" "$svc_name"
@@ -6936,6 +7056,10 @@ delete_single_service() {
     rm -f "${cfg_yaml}.quota.json" "${cfg_yaml}.totals.json" "${cfg_yaml}.totals.json.host"
     rm -f "${CONFIG_DIR}/.${svc_name}.scepter.sock"
     [ -n "$cfg" ] && rm -f "${cfg}.bak" "${cfg}.prev"
+    if [[ "$svc_name" == dagger-failover-* ]]; then
+        local fo_name="${svc_name#dagger-failover-}"
+        rm -f "${CONFIG_DIR}/failover-${fo_name}.json" "${CONFIG_DIR}/failover-${fo_name}.json.bak" "${FAILOVER_STATE_DIR}/${fo_name}.json"
+    fi
     rm -f "${TLS_DIR}/${svc_name}.crt" "${TLS_DIR}/${svc_name}.key"
     rm -f "${CERTBOT_HOOK_DIR}/daggerconnect-${svc_name}.sh" 2>/dev/null || true
     ok "Removed service: ${svc_name}"
@@ -6944,6 +7068,7 @@ delete_single_service() {
 cleanup_deleted_service_dirs() {
     systemctl daemon-reload 2>/dev/null || true
     [ -d "$CONFIG_DIR" ] && [ -z "$(ls -A "$CONFIG_DIR")" ] && rmdir "$CONFIG_DIR" 2>/dev/null || true
+    [ -d "$FAILOVER_STATE_DIR" ] && [ -z "$(ls -A "$FAILOVER_STATE_DIR")" ] && rmdir "$FAILOVER_STATE_DIR" 2>/dev/null || true
     rmdir "${TLS_DIR}" "$(dirname "${TLS_DIR}")" 2>/dev/null || true
 }
 
@@ -7937,7 +8062,7 @@ PY
 
     ask_ports
     echo ""
-    if [ "$TRANSPORT" != "wattun" ]; then
+    if [ "$TRANSPORT" != "wattun" ] && [ "$TRANSPORT" != "gost" ]; then
         ask_socks5
         echo ""
     else
@@ -8273,8 +8398,21 @@ PY
         if [ -n "$TUN_SPOOF_SRC" ] || [ -n "$TUN_SPOOF_DST" ]; then
             ui_box_kv "Spoof" "src=${TUN_SPOOF_SRC:-none} dst=${TUN_SPOOF_DST:-none}" "$C_GOLD" 13
         fi
+    elif [ "$TRANSPORT" = "gost" ]; then
+        ui_box_kv "GOST" "${GOST_TRANSPORT} | rev=${GOST_REVERSE:-false} | udp=${GOST_UDP:-false}" "$C_ACCENT" 13
+        if [ "${GOST_REVERSE:-false}" = "true" ]; then
+            ui_box_kv "Reverse Peer" "${SERVER_IP}:${SERVER_PORT}" "$C_GOLD" 13
+            ui_box_kv "Mapped" "${GOST_PORT_SPECS:-none}" "$C_WHITE" 13
+        else
+            ui_box_kv "Listener" "0.0.0.0:${SERVER_PORT}" "$C_GOLD" 13
+        fi
     elif [ "$TRANSPORT" = "wattun" ]; then
         ui_box_kv "Carrier" "${WATTUN_CARRIER} | FEC: ${WATTUN_FEC}" "$C_ACCENT" 13
+        if [ "${WATTUN_REVERSE:-false}" = "true" ]; then
+            ui_box_kv "Reverse Peer" "${SERVER_IP}:${SERVER_PORT}" "$C_GOLD" 13
+        elif wattun_carrier_needs_port "$WATTUN_CARRIER"; then
+            ui_box_kv "Listener" "0.0.0.0:${SERVER_PORT}" "$C_GOLD" 13
+        fi
         ui_box_kv "Allowlist" "${WATTUN_ALLOW_PORTS:-any port}" "$C_WHITE" 13
     elif [ "$TRANSPORT" = "quantom-paqet-x" ]; then
         ui_box_kv "Listener" "0.0.0.0:${SERVER_PORT} (${PAQET_IFACE} ${PAQET_LOCAL_IP})" "$C_ACCENT" 13
@@ -8294,8 +8432,8 @@ linktest_listen() {
     [ -f "$BUNDLE_DIR/tester.py" ] || error "Missing tester.py beside install.sh."
     ensure_launcher server
     ensure_paqet_binary
-    ensure_wattun_binary
-    ensure_gost_binary
+    ( ensure_wattun_binary ) || warn "WatTunnel unavailable — skipping WatTunnel tests in benchmark."
+    ( ensure_gost_binary ) || warn "GOST unavailable — skipping GOST tests in benchmark."
     install_openssl
     SERVER_PUBLIC_IP=""
     ask_server_public_ip
@@ -8368,8 +8506,8 @@ linktest_probe() {
     [ -f "$BUNDLE_DIR/tester.py" ] || error "Missing tester.py beside install.sh."
     ensure_launcher client
     ensure_paqet_binary
-    ensure_wattun_binary
-    ensure_gost_binary
+    ( ensure_wattun_binary ) || warn "WatTunnel unavailable — skipping WatTunnel tests in benchmark."
+    ( ensure_gost_binary ) || warn "GOST unavailable — skipping GOST tests in benchmark."
     install_openssl
     local -a args=(client --launcher "$LAUNCHER" --paqet "$PAQET_BIN" --wattun "$WATTUN_BIN" --gost "$GOST_BIN" --link "$link" --mode "$mode")
     if [ -n "$only_ids" ]; then
@@ -8474,48 +8612,101 @@ install_failover_script() {
     mkdir -p "$FAILOVER_STATE_DIR" || error "Cannot create ${FAILOVER_STATE_DIR}."
     cat > "${FAILOVER_SCRIPT}.new" <<'FAILOVER_PY'
 #!/usr/bin/env python3
-"""Dagger Tunnel — lightweight ordered/lowest-latency TCP failover proxy & watchdog."""
+"""Dagger Tunnel — lightweight ordered/lowest-latency/smart TCP failover proxy & watchdog."""
 import asyncio
 import json
 import os
 import signal
+import socket
 import statistics
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
 
-def send_telegram(token: str, chat_id: str, text: str) -> None:
+def fmt_addr(host: str, port: int) -> str:
+    h = host.strip()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    return f"[{h}]:{port}" if ":" in h else f"{h}:{port}"
+
+
+def send_telegram(token: str, chat_id: str, text: str, name: str = "") -> None:
     if not token or not chat_id:
         return
     try:
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         data = urllib.parse.urlencode({"chat_id": chat_id, "text": text}).encode("utf-8")
         req = urllib.request.Request(url, data=data, method="POST")
-        with urllib.request.urlopen(req, timeout=8):
-            pass
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            if getattr(resp, "status", 200) >= 400:
+                print(f"[failover:{name}] telegram warning: HTTP {resp.status}", flush=True)
+    except Exception as exc:
+        # Never print token or URL containing token.
+        print(f"[failover:{name}] telegram warning: {type(exc).__name__}", flush=True)
+
+
+def _tune_socket(writer: asyncio.StreamWriter) -> None:
+    sock = writer.get_extra_info("socket")
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except OSError:
+        pass
+
+
+async def _close_writer(writer: asyncio.StreamWriter, timeout: float = 1.0) -> None:
+    if writer is None:
+        return
+    try:
+        if not writer.is_closing():
+            writer.close()
+        await asyncio.wait_for(writer.wait_closed(), timeout=timeout)
     except Exception:
         pass
 
 
-async def pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+async def pipe(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    idle_timeout: float = 300.0,
+    error_event: asyncio.Event | None = None,
+) -> bool:
+    """Copy one direction of a full-duplex TCP stream with proper half-close."""
     try:
         while True:
-            chunk = await reader.read(65536)
+            if idle_timeout > 0:
+                chunk = await asyncio.wait_for(reader.read(65536), timeout=idle_timeout)
+            else:
+                chunk = await reader.read(65536)
             if not chunk:
-                break
+                # Clean EOF: half-close write side only so reverse direction finishes its reply.
+                try:
+                    if writer.can_write_eof() and not writer.is_closing():
+                        writer.write_eof()
+                        await asyncio.wait_for(writer.drain(), timeout=5.0)
+                except Exception:
+                    pass
+                return True
             writer.write(chunk)
-            await writer.drain()
+            if idle_timeout > 0:
+                await asyncio.wait_for(writer.drain(), timeout=idle_timeout)
+            else:
+                await writer.drain()
+    except asyncio.CancelledError:
+        raise
     except Exception:
-        pass
-    finally:
-        try:
-            writer.close()
-            await writer.wait_closed()
-        except Exception:
-            pass
+        if error_event is not None:
+            error_event.set()
+        return False
 
 
 class FailoverDaemon:
@@ -8523,11 +8714,19 @@ class FailoverDaemon:
         self.cfg_path = Path(cfg_path)
         self.cfg = json.loads(self.cfg_path.read_text(encoding="utf-8"))
         self.name = str(self.cfg["name"])
-        self.listen_host = str(self.cfg.get("listen_host", "0.0.0.0"))
+        lh = str(self.cfg.get("listen_host", "0.0.0.0")).strip()
+        if lh.startswith("[") and lh.endswith("]"):
+            lh = lh[1:-1]
+        self.listen_host = lh or "0.0.0.0"
         self.listen_port = int(self.cfg["listen_port"])
         self.mode = str(self.cfg.get("mode", "ordered"))
+        if self.mode not in ("ordered", "lowest_latency", "smart"):
+            raise ValueError(f"Unsupported mode: {self.mode}")
         self.interval = max(1.0, float(self.cfg.get("interval_sec", 3.0)))
         self.probe_timeout = max(0.5, float(self.cfg.get("probe_timeout_sec", 2.5)))
+        self.connect_timeout = max(0.5, float(self.cfg.get("connect_timeout_sec", self.probe_timeout)))
+        self.idle_timeout = max(0.0, float(self.cfg.get("idle_timeout_sec", 300.0)))
+        self.max_connections = max(16, int(self.cfg.get("max_connections", 1024)))
         self.probe_mode = str(self.cfg.get("probe_mode", "e2e")).strip().lower()
         if self.probe_mode not in ("e2e", "echo", "tcp"):
             self.probe_mode = "e2e"
@@ -8535,6 +8734,7 @@ class FailoverDaemon:
         self.probe_payload = raw_payload.encode("utf-8") if isinstance(raw_payload, str) else b""
         raw_expect = str(self.cfg.get("probe_expect", "") or "")
         self.probe_expect = raw_expect.encode("utf-8") if raw_expect else b""
+        self.probe_min_rtt_ms = max(0.0, float(self.cfg.get("probe_min_rtt_ms", 0.0)))
         self.down_after = max(1, int(self.cfg.get("down_after", 2)))
         self.up_after = max(1, int(self.cfg.get("up_after", 2)))
         self.failback_sec = max(0.0, float(self.cfg.get("failback_sec", 15.0)))
@@ -8543,16 +8743,26 @@ class FailoverDaemon:
         self.min_score_delta = max(0.5, float(self.cfg.get("min_score_delta", 5.0)))
         self.speed_kb = max(0, min(1024, int(self.cfg.get("speed_kb", 0))))
         self.state_path = Path(self.cfg.get("state_file", f"/var/lib/dagger-failover/{self.name}.json"))
-        self.tg_token = str(self.cfg.get("telegram_bot_token", "") or "")
-        self.tg_chat = str(self.cfg.get("telegram_chat_id", "") or "")
+        self.tg_token = str(self.cfg.get("telegram_bot_token", "") or os.environ.get("DAGGER_TG_TOKEN", ""))
+        self.tg_chat = str(self.cfg.get("telegram_chat_id", "") or os.environ.get("DAGGER_TG_CHAT", ""))
+
+        raw_backends = self.cfg.get("backends") or []
+        if not isinstance(raw_backends, list) or len(raw_backends) == 0:
+            raise ValueError("No backends configured")
 
         self.backends = []
-        for idx, b in enumerate(self.cfg["backends"]):
+        for idx, b in enumerate(raw_backends):
+            host = str(b["host"]).strip()
+            if host.startswith("[") and host.endswith("]"):
+                host = host[1:-1]
+            port = int(b["port"])
+            if not (1 <= port <= 65535):
+                raise ValueError(f"Invalid backend port: {port}")
             self.backends.append({
                 "index": idx,
-                "label": str(b.get("label") or f"{b['host']}:{b['port']}"),
-                "host": str(b["host"]),
-                "port": int(b["port"]),
+                "label": str(b.get("label") or fmt_addr(host, port)),
+                "host": host,
+                "port": port,
                 "up": True,
                 "rtt_ms": None,
                 "consec_fail": 0,
@@ -8573,21 +8783,30 @@ class FailoverDaemon:
         self.last_rank_at = None
         self.next_rank_at = None
         self.rank_event = asyncio.Event()
+        self.rank_pending = False
         self.stop_event = asyncio.Event()
+        self._probe_lock = asyncio.Lock()
+        self.client_tasks: set = set()
+        self._last_cap_log = 0.0
 
     def _log(self, msg: str) -> None:
         print(f"[failover:{self.name}] {msg}", flush=True)
+
+    def _request_rank(self) -> None:
+        self.rank_pending = True
+        self.rank_event.set()
 
     def _write_state(self) -> None:
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
             doc = {
                 "name": self.name,
-                "listen": f"{self.listen_host}:{self.listen_port}",
+                "listen": fmt_addr(self.listen_host, self.listen_port),
                 "mode": self.mode,
                 "probe_mode": self.probe_mode,
                 "active_index": self.active_idx,
                 "active_label": self.backends[self.active_idx]["label"],
+                "active_conns": len(self.client_tasks),
                 "total_switches": self.total_switches,
                 "last_switch_at": self.last_switch_at,
                 "last_switch_reason": self.last_switch_reason,
@@ -8599,7 +8818,7 @@ class FailoverDaemon:
                     {
                         "index": b["index"],
                         "label": b["label"],
-                        "addr": f"{b['host']}:{b['port']}",
+                        "addr": fmt_addr(b["host"], b["port"]),
                         "up": b["up"],
                         "rtt_ms": b["rtt_ms"],
                         "consec_fail": b["consec_fail"],
@@ -8634,19 +8853,32 @@ class FailoverDaemon:
         self._log(msg)
         self._write_state()
         if self.tg_token and self.tg_chat:
-            loop = asyncio.get_running_loop()
-            loop.run_in_executor(None, send_telegram, self.tg_token, self.tg_chat, f"[Dagger Failover:{self.name}] {msg}")
+            t = threading.Thread(
+                target=send_telegram,
+                args=(self.tg_token, self.tg_chat, f"[Dagger Failover:{self.name}] {msg}", self.name),
+                daemon=True,
+            )
+            t.start()
 
-    async def _probe_one(self, b: dict) -> None:
+    async def _single_probe(self, host: str, port: int):
+        """Single end-to-end probe bounded by one overall deadline."""
         t0 = time.monotonic()
+        deadline = t0 + self.probe_timeout
         ok = False
         rtt = None
         err = ""
         writer = None
+
+        def rem() -> float:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise asyncio.TimeoutError()
+            return left
+
         try:
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(b["host"], b["port"]),
-                timeout=self.probe_timeout,
+                asyncio.open_connection(host, port),
+                timeout=rem(),
             )
             if self.probe_mode == "tcp":
                 rtt = round((time.monotonic() - t0) * 1000.0, 1)
@@ -8654,42 +8886,60 @@ class FailoverDaemon:
             else:
                 if self.probe_payload:
                     writer.write(self.probe_payload)
-                    await asyncio.wait_for(writer.drain(), timeout=self.probe_timeout)
+                    await asyncio.wait_for(writer.drain(), timeout=rem())
+                max_bytes = max(4096, len(self.probe_expect) + 1024)
+                buf = bytearray()
                 try:
-                    data = await asyncio.wait_for(reader.read(256), timeout=self.probe_timeout)
-                    rtt = round((time.monotonic() - t0) * 1000.0, 1)
-                    if self.probe_mode == "echo":
-                        if data and (not self.probe_expect or self.probe_expect in data):
+                    if self.probe_mode == "echo" or self.probe_expect:
+                        while len(buf) < max_bytes:
+                            chunk = await asyncio.wait_for(
+                                reader.read(min(2048, max_bytes - len(buf))),
+                                timeout=rem(),
+                            )
+                            if not chunk:
+                                break
+                            buf.extend(chunk)
+                            if self.probe_expect and self.probe_expect in buf:
+                                break
+                        rtt = round((time.monotonic() - t0) * 1000.0, 1)
+                        if buf and (not self.probe_expect or self.probe_expect in buf):
                             ok = True
                         else:
-                            err = "bad echo reply"
+                            err = "bad echo/expect reply"
                     else:
-                        # e2e mode: any data or clean remote EOF proves path carried a round-trip.
-                        # Silent DPI blackholes hang until TimeoutError.
-                        ok = True
-                except ConnectionResetError:
-                    # Remote TCP RST (e.g. Xray rejecting HTTP probe) still proves live e2e path.
-                    if self.probe_mode == "e2e":
+                        # e2e mode without probe_expect: binary/TLS backends (e.g. VLESS/Reality)
+                        # often close cleanly with 0 bytes or RST after receiving an HTTP probe.
+                        # Note: forged DPI RST/FIN can mimic this unless probe_expect or
+                        # probe_min_rtt_ms is configured.
+                        data = await asyncio.wait_for(reader.read(256), timeout=rem())
                         rtt = round((time.monotonic() - t0) * 1000.0, 1)
-                        ok = True
+                        if not data and self.probe_min_rtt_ms > 0 and rtt < self.probe_min_rtt_ms:
+                            err = f"fast eof ({rtt}ms < {self.probe_min_rtt_ms}ms)"
+                        else:
+                            ok = True
+                except ConnectionResetError:
+                    rtt = round((time.monotonic() - t0) * 1000.0, 1)
+                    if self.probe_mode == "e2e" and not self.probe_expect:
+                        if self.probe_min_rtt_ms > 0 and rtt < self.probe_min_rtt_ms:
+                            err = f"fast rst ({rtt}ms < {self.probe_min_rtt_ms}ms)"
+                        else:
+                            ok = True
                     else:
                         err = "reset"
                 except asyncio.TimeoutError:
                     err = "timeout/blackhole"
         except asyncio.TimeoutError:
-            err = "connect timeout"
+            err = "connect/probe timeout"
         except ConnectionRefusedError:
             err = "refused"
         except OSError as exc:
             err = f"os:{exc.errno}"
         finally:
-            if writer is not None:
-                try:
-                    writer.close()
-                    await writer.wait_closed()
-                except Exception:
-                    pass
+            await _close_writer(writer, timeout=0.5)
+        return ok, rtt, err
 
+    async def _probe_one(self, b: dict) -> None:
+        ok, rtt, err = await self._single_probe(b["host"], b["port"])
         now = time.time()
         if ok:
             b["rtt_ms"] = rtt
@@ -8709,96 +8959,53 @@ class FailoverDaemon:
                 b["up"] = False
                 self._log(f"DOWN: {b['label']} (failed {b['consec_fail']}x, err={b['last_err']})")
 
-    async def _single_probe(self, host: str, port: int):
-        t0 = time.monotonic()
-        ok = False
-        rtt = None
-        err = ""
-        writer = None
-        try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port),
-                timeout=self.probe_timeout,
-            )
-            if self.probe_mode == "tcp":
-                rtt = round((time.monotonic() - t0) * 1000.0, 1)
-                ok = True
-            else:
-                if self.probe_payload:
-                    writer.write(self.probe_payload)
-                    await asyncio.wait_for(writer.drain(), timeout=self.probe_timeout)
-                try:
-                    data = await asyncio.wait_for(reader.read(256), timeout=self.probe_timeout)
-                    rtt = round((time.monotonic() - t0) * 1000.0, 1)
-                    if self.probe_mode == "echo":
-                        if data and (not self.probe_expect or self.probe_expect in data):
-                            ok = True
-                        else:
-                            err = "bad echo reply"
-                    else:
-                        ok = True
-                except ConnectionResetError:
-                    if self.probe_mode == "e2e":
-                        rtt = round((time.monotonic() - t0) * 1000.0, 1)
-                        ok = True
-                    else:
-                        err = "reset"
-                except asyncio.TimeoutError:
-                    err = "timeout/blackhole"
-        except asyncio.TimeoutError:
-            err = "connect timeout"
-        except ConnectionRefusedError:
-            err = "refused"
-        except OSError as exc:
-            err = f"os:{exc.errno}"
-        finally:
-            if writer is not None:
-                try:
-                    writer.close()
-                    await writer.wait_closed()
-                except Exception:
-                    pass
-        return ok, rtt, err
-
     async def _micro_speed_mbps(self, b: dict):
         s_addr = b.get("speed_addr", "")
         if not s_addr or self.speed_kb <= 0 or ":" not in s_addr:
             return None
-        shost, sport_s = s_addr.rsplit(":", 1)
+        if s_addr.startswith("[") and "]:" in s_addr:
+            shost, sport_s = s_addr[1:].split("]:", 1)
+        else:
+            shost, sport_s = s_addr.rsplit(":", 1)
         target_bytes = self.speed_kb * 1024
+        deadline = time.monotonic() + 8.0
         writer = None
+
+        def rem(cap: float = 5.0) -> float:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise asyncio.TimeoutError()
+            return min(cap, left)
+
         try:
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(shost.strip(), int(sport_s.strip())),
-                timeout=3.0,
+                timeout=rem(3.0),
             )
             t0 = time.monotonic()
             writer.write(f"DL {target_bytes}\n".encode("ascii"))
-            await asyncio.wait_for(writer.drain(), timeout=3.0)
+            await asyncio.wait_for(writer.drain(), timeout=rem(3.0))
             got = 0
             while got < target_bytes:
-                chunk = await asyncio.wait_for(reader.read(65536), timeout=5.0)
+                chunk = await asyncio.wait_for(reader.read(65536), timeout=rem(5.0))
                 if not chunk:
                     break
                 got += len(chunk)
             dt = time.monotonic() - t0
-            if got >= min(target_bytes, 65536) and dt > 0:
+            if got >= target_bytes and dt > 0:
                 return round((got * 8.0 / 1e6) / dt, 2)
+            return 0.0
         except Exception:
             return 0.0
         finally:
-            if writer is not None:
-                try:
-                    writer.close()
-                    await writer.wait_closed()
-                except Exception:
-                    pass
-        return None
+            await _close_writer(writer, timeout=0.5)
 
     async def _rank_one(self, b: dict) -> None:
         rtts = []
         last_err = ""
         for _ in range(self.rank_probes):
+            if self.stop_event.is_set():
+                return
             ok, rtt, err = await self._single_probe(b["host"], b["port"])
             if ok and rtt is not None:
                 rtts.append(rtt)
@@ -8808,6 +9015,8 @@ class FailoverDaemon:
         fails = self.rank_probes - len(rtts)
         loss_pct = round(fails * 100.0 / self.rank_probes, 1)
         b["loss_pct"] = loss_pct
+        min_ok = min(self.up_after, self.rank_probes)
+        was_up = b["up"]
         if rtts:
             med = round(statistics.median(rtts), 1)
             jit = round(statistics.stdev(rtts), 1) if len(rtts) > 1 else 0.0
@@ -8821,57 +9030,90 @@ class FailoverDaemon:
             if sp == 0.0:
                 score -= 25.0
             b["score"] = round(max(0.0, score), 1)
-            if not b["up"]:
-                b["up"] = True
-                b["up_since"] = time.time()
+            if len(rtts) >= min_ok and loss_pct < 50.0:
+                b["last_err"] = ""
                 b["consec_fail"] = 0
-                b["consec_ok"] = self.up_after
-            b["last_err"] = ""
+                b["consec_ok"] = max(b["consec_ok"], self.up_after)
+                if not was_up:
+                    b["up"] = True
+                    b["up_since"] = time.time()
+                    self._log(f"UP: {b['label']} (rank {med}ms, loss={loss_pct}%, score={b['score']})")
+            else:
+                b["last_err"] = last_err or f"high loss ({loss_pct}%)"
+                b["consec_ok"] = 0
+                b["consec_fail"] = max(b["consec_fail"], self.down_after)
+                if was_up:
+                    b["up"] = False
+                    self._log(f"DOWN: {b['label']} (rank loss={loss_pct}%, ok={len(rtts)}/{self.rank_probes})")
         else:
             b["rtt_med_ms"] = None
             b["jitter_ms"] = None
+            b["rtt_ms"] = None
             b["speed_mbps"] = None
             b["score"] = 0.0
             b["last_err"] = last_err or "all probes failed"
-            if b["up"]:
+            b["consec_ok"] = 0
+            b["consec_fail"] = max(b["consec_fail"], self.down_after)
+            if was_up:
                 b["up"] = False
-                b["consec_fail"] = self.down_after
-                b["consec_ok"] = 0
+                self._log(f"DOWN: {b['label']} (rank 100% loss, err={b['last_err']})")
 
     async def rank_all(self, reason: str = "scheduled") -> None:
-        self._log(f"RANK START ({reason}): {len(self.backends)} backends x {self.rank_probes} probes (speed_kb={self.speed_kb})")
-        for b in self.backends:
-            await self._rank_one(b)
-        now = time.time()
-        self.last_rank_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
-        self.next_rank_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + self.rank_interval))
-        summary = ", ".join(
-            f"{b['label']}={b['score'] if b['score'] is not None else '-'}({b['rtt_med_ms']}ms/j{b['jitter_ms']}/l{b['loss_pct']}%)"
-            for b in self.backends
-        )
-        self._log(f"RANK DONE: {summary}")
-        if self.mode == "smart":
-            healthy = [b for b in self.backends if b["up"] and (b["score"] or 0.0) > 0.0]
-            if healthy:
-                ranked = sorted(healthy, key=lambda x: (-(x["score"] or 0.0), x["rtt_med_ms"] or 99999.0, x["index"]))
-                best = ranked[0]
-                cur = self.backends[self.active_idx]
-                cur_score = cur["score"] or 0.0
-                if not cur["up"] or cur_score <= 0.0:
-                    self._switch(best["index"], f"smart: active down, winner {best['label']} score={best['score']}")
-                elif best["index"] != cur["index"] and (best["score"] - cur_score) >= self.min_score_delta:
-                    self._switch(best["index"], f"smart: score {best['score']} vs {cur_score} (+{best['score']-cur_score:.1f})")
-        self._write_state()
+        async with self._probe_lock:
+            if self.stop_event.is_set():
+                return
+            self.rank_pending = False
+            self.rank_event.clear()
+            self._log(f"RANK START ({reason}): {len(self.backends)} backends x {self.rank_probes} probes (speed_kb={self.speed_kb})")
+            for b in self.backends:
+                if self.stop_event.is_set():
+                    return
+                await self._rank_one(b)
+            now = time.time()
+            self.last_rank_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+            self.next_rank_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + self.rank_interval))
+            summary = ", ".join(
+                f"{b['label']}={b['score'] if b['score'] is not None else '-'}({b['rtt_med_ms']}ms/j{b['jitter_ms']}/l{b['loss_pct']}%)"
+                for b in self.backends
+            )
+            self._log(f"RANK DONE: {summary}")
+            if self.mode == "smart":
+                healthy = [b for b in self.backends if b["up"]]
+                if healthy:
+                    ranked = sorted(
+                        healthy,
+                        key=lambda x: (
+                            -(x["score"] if x["score"] is not None else -1.0),
+                            x["rtt_med_ms"] if x["rtt_med_ms"] is not None else 99999.0,
+                            x["index"],
+                        ),
+                    )
+                    best = ranked[0]
+                    cur = self.backends[self.active_idx]
+                    best_score = best["score"] if best["score"] is not None else 0.0
+                    cur_score = cur["score"]
+                    if not cur["up"]:
+                        self._switch(best["index"], f"smart: active down, winner {best['label']} score={best_score}")
+                    elif cur_score is None:
+                        self._switch(best["index"], f"smart: initial rank winner {best['label']} score={best_score}")
+                    elif best["index"] != cur["index"] and cur_score <= 0.0 and best_score > 0.0:
+                        self._switch(best["index"], f"smart: active score=0.0, winner {best['label']} score={best_score}")
+                    elif best["index"] != cur["index"] and (best_score - cur_score) >= self.min_score_delta:
+                        self._switch(best["index"], f"smart: score {best_score} vs {cur_score} (+{best_score - cur_score:.1f})")
+            self._write_state()
 
     async def rank_loop(self) -> None:
+        # Run startup rank asynchronously after start_server() is already listening.
+        await self.rank_all("startup")
         while not self.stop_event.is_set():
+            if self.rank_pending:
+                await self.rank_all("manual SIGUSR1")
+                continue
             wait_s = self.rank_interval
-            self.rank_event.clear()
+            stop_wait = asyncio.create_task(self.stop_event.wait())
+            rank_wait = asyncio.create_task(self.rank_event.wait())
             done, pending = await asyncio.wait(
-                [
-                    asyncio.create_task(self.stop_event.wait()),
-                    asyncio.create_task(self.rank_event.wait()),
-                ],
+                [stop_wait, rank_wait],
                 timeout=wait_s,
                 return_when=asyncio.FIRST_COMPLETED,
             )
@@ -8881,7 +9123,7 @@ class FailoverDaemon:
                 await asyncio.gather(*pending, return_exceptions=True)
             if self.stop_event.is_set():
                 break
-            reason = "manual SIGUSR1" if self.rank_event.is_set() else "hourly schedule"
+            reason = "manual SIGUSR1" if self.rank_pending else f"scheduled ({int(self.rank_interval)}s)"
             await self.rank_all(reason)
 
     def _select_best(self) -> None:
@@ -8891,10 +9133,25 @@ class FailoverDaemon:
         if not healthy:
             return
         if self.mode == "smart":
+            ranked = sorted(
+                healthy,
+                key=lambda x: (
+                    -(x["score"] if x["score"] is not None else -1.0),
+                    x["rtt_ms"] if x["rtt_ms"] is not None else 99999.0,
+                    x["index"],
+                ),
+            )
+            best = ranked[0]
             if not cur["up"]:
-                ranked = sorted(healthy, key=lambda x: (-(x["score"] or 0.0), x["rtt_ms"] or 99999.0, x["index"]))
-                best = ranked[0]
                 self._switch(best["index"], f"smart failover: {cur['label']} down -> {best['label']} (score={best['score']})")
+            elif (
+                best["index"] != cur["index"]
+                and best["score"] is not None
+                and cur["score"] is not None
+                and (best["score"] - cur["score"]) >= self.min_score_delta
+                and (now - best["up_since"]) >= self.failback_sec
+            ):
+                self._switch(best["index"], f"smart failback: {best['label']} score={best['score']} vs {cur['score']} after {int(self.failback_sec)}s healthy")
             return
         if self.mode == "lowest_latency":
             ranked = sorted(healthy, key=lambda x: (x["rtt_ms"] if x["rtt_ms"] is not None else 999999.0, x["index"]))
@@ -8915,9 +9172,12 @@ class FailoverDaemon:
 
     async def probe_loop(self) -> None:
         while not self.stop_event.is_set():
-            await asyncio.gather(*(self._probe_one(b) for b in self.backends))
-            self._select_best()
-            self._write_state()
+            async with self._probe_lock:
+                if self.stop_event.is_set():
+                    break
+                await asyncio.gather(*(self._probe_one(b) for b in self.backends))
+                self._select_best()
+                self._write_state()
             try:
                 await asyncio.wait_for(self.stop_event.wait(), timeout=self.interval)
             except asyncio.TimeoutError:
@@ -8927,49 +9187,115 @@ class FailoverDaemon:
         primary = [self.backends[self.active_idx]]
         others = [b for b in self.backends if b["index"] != self.active_idx and b["up"]]
         if self.mode == "smart":
-            others.sort(key=lambda x: (-(x["score"] or 0.0), x["rtt_ms"] or 99999.0, x["index"]))
+            others.sort(key=lambda x: (-(x["score"] if x["score"] is not None else -1.0), x["rtt_ms"] or 99999.0, x["index"]))
         elif self.mode == "lowest_latency":
             others.sort(key=lambda x: (x["rtt_ms"] if x["rtt_ms"] is not None else 99999.0, x["index"]))
         rest = [b for b in self.backends if b["index"] != self.active_idx and not b["up"]]
         return primary + others + rest
 
     async def handle_client(self, c_reader: asyncio.StreamReader, c_writer: asyncio.StreamWriter) -> None:
-        u_reader = u_writer = None
-        for b in self._ordered_candidates():
-            try:
-                u_reader, u_writer = await asyncio.wait_for(
-                    asyncio.open_connection(b["host"], b["port"]),
-                    timeout=3.0,
-                )
-                if b["index"] != self.active_idx and not self.backends[self.active_idx]["up"]:
-                    self._switch(b["index"], "in-flight fallback")
-                break
-            except Exception:
-                b["consec_fail"] += 1
-                if b["up"] and b["consec_fail"] >= self.down_after:
-                    b["up"] = False
-                    self._log(f"DOWN (connect): {b['label']}")
-                    self._select_best()
-        if u_reader is None or u_writer is None:
-            try:
-                c_writer.close()
-                await c_writer.wait_closed()
-            except Exception:
-                pass
+        if len(self.client_tasks) >= self.max_connections:
+            now = time.monotonic()
+            if now - self._last_cap_log > 10.0:
+                self._last_cap_log = now
+                self._log(f"WARN: max_connections ({self.max_connections}) reached, dropping client")
+            await _close_writer(c_writer, timeout=0.5)
             return
-        await asyncio.gather(pipe(c_reader, u_writer), pipe(u_reader, c_writer))
+
+        task = asyncio.current_task()
+        if task is not None:
+            self.client_tasks.add(task)
+        u_reader = u_writer = None
+        try:
+            _tune_socket(c_writer)
+            for b in self._ordered_candidates():
+                try:
+                    u_reader, u_writer = await asyncio.wait_for(
+                        asyncio.open_connection(b["host"], b["port"]),
+                        timeout=self.connect_timeout,
+                    )
+                    _tune_socket(u_writer)
+                    b["consec_fail"] = 0
+                    b["last_err"] = ""
+                    if not b["up"]:
+                        b["consec_ok"] += 1
+                        if b["consec_ok"] >= self.up_after:
+                            b["up"] = True
+                            b["up_since"] = time.time()
+                            self._log(f"UP (connect): {b['label']}")
+                    if b["index"] != self.active_idx and b["up"] and not self.backends[self.active_idx]["up"]:
+                        self._switch(b["index"], "in-flight fallback")
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    b["consec_ok"] = 0
+                    b["consec_fail"] += 1
+                    b["last_err"] = type(exc).__name__
+                    if b["up"] and b["consec_fail"] >= self.down_after:
+                        b["up"] = False
+                        self._log(f"DOWN (connect): {b['label']} ({b['last_err']})")
+                        self._select_best()
+            if u_reader is None or u_writer is None:
+                return
+
+            err_ev = asyncio.Event()
+            t1 = asyncio.create_task(pipe(c_reader, u_writer, self.idle_timeout, err_ev))
+            t2 = asyncio.create_task(pipe(u_reader, c_writer, self.idle_timeout, err_ev))
+            ev_wait = asyncio.create_task(err_ev.wait())
+            ev_wait2 = None
+            try:
+                done, _ = await asyncio.wait(
+                    [t1, t2, ev_wait],
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if ev_wait in done:
+                    for p in (t1, t2):
+                        if not p.done():
+                            p.cancel()
+                    await asyncio.gather(t1, t2, return_exceptions=True)
+                else:
+                    ev_wait.cancel()
+                    await asyncio.gather(ev_wait, return_exceptions=True)
+                    rem_tasks = [t for t in (t1, t2) if not t.done()]
+                    if rem_tasks:
+                        ev_wait2 = asyncio.create_task(err_ev.wait())
+                        done2, _ = await asyncio.wait(
+                            rem_tasks + [ev_wait2],
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if ev_wait2 in done2:
+                            for p in rem_tasks:
+                                if not p.done():
+                                    p.cancel()
+                            await asyncio.gather(*rem_tasks, return_exceptions=True)
+                        else:
+                            ev_wait2.cancel()
+                            await asyncio.gather(ev_wait2, return_exceptions=True)
+                            await asyncio.gather(*rem_tasks, return_exceptions=True)
+            finally:
+                leftover = [t for t in (t1, t2, ev_wait, ev_wait2) if t is not None and not t.done()]
+                for t in leftover:
+                    t.cancel()
+                if leftover:
+                    await asyncio.gather(*leftover, return_exceptions=True)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            await asyncio.gather(
+                _close_writer(u_writer, timeout=0.5),
+                _close_writer(c_writer, timeout=0.5),
+                return_exceptions=True,
+            )
+            if task is not None:
+                self.client_tasks.discard(task)
 
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, self.stop_event.set)
-        loop.add_signal_handler(signal.SIGUSR1, self.rank_event.set)
-        if self.mode == "smart":
-            await self.rank_all("startup")
-        else:
-            await asyncio.gather(*(self._probe_one(b) for b in self.backends))
-            self._select_best()
-        self._write_state()
+        loop.add_signal_handler(signal.SIGUSR1, self._request_rank)
+
         server = await asyncio.start_server(
             self.handle_client,
             self.listen_host,
@@ -8977,22 +9303,44 @@ class FailoverDaemon:
             reuse_address=True,
             backlog=1024,
         )
+        self._write_state()
         self._log(
-            f"listening {self.listen_host}:{self.listen_port} | mode={self.mode} | probe={self.probe_mode} | "
+            f"listening {fmt_addr(self.listen_host, self.listen_port)} | mode={self.mode} | probe={self.probe_mode} | "
             f"backends={[b['label'] for b in self.backends]}"
         )
         probe_task = asyncio.create_task(self.probe_loop())
         rank_task = asyncio.create_task(self.rank_loop()) if self.mode == "smart" else None
+
         await self.stop_event.wait()
-        probe_task.cancel()
-        if rank_task:
-            rank_task.cancel()
+        self._log("shutting down...")
         server.close()
-        await server.wait_closed()
+
+        bg_tasks = [probe_task] + ([rank_task] if rank_task is not None else [])
+        for t in bg_tasks:
+            t.cancel()
+        await asyncio.gather(*bg_tasks, return_exceptions=True)
+
+        if self.client_tasks:
+            # Brief grace period for in-flight requests, then cancel to avoid SIGKILL.
+            active = list(self.client_tasks)
+            try:
+                await asyncio.wait_for(asyncio.gather(*active, return_exceptions=True), timeout=1.0)
+            except asyncio.TimeoutError:
+                for t in list(self.client_tasks):
+                    t.cancel()
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*list(self.client_tasks), return_exceptions=True),
+                        timeout=3.0,
+                    )
+                except asyncio.TimeoutError:
+                    pass
+
         try:
-            await probe_task
-        except asyncio.CancelledError:
+            await asyncio.wait_for(server.wait_closed(), timeout=2.0)
+        except asyncio.TimeoutError:
             pass
+        self._log("stopped cleanly")
 
 
 if __name__ == "__main__":
@@ -9007,13 +9355,24 @@ FAILOVER_PY
 failover_create() {
     local name="$1" listen_port="$2" backends_csv="$3"
     local mode="${4:-ordered}" interval="${5:-5}" down_after="${6:-2}" up_after="${7:-2}" failback_sec="${8:-30}"
-    local tg_token="${9:-}" tg_chat="${10:-}" probe_mode="${11:-e2e}" probe_expect="${12:-}" probe_timeout="${13:-2.5}"
+    local tg_token="${9:-${DAGGER_TG_TOKEN:-}}" tg_chat="${10:-${DAGGER_TG_CHAT:-}}" probe_mode="${11:-e2e}" probe_expect="${12:-}" probe_timeout="${13:-2.5}"
     local rank_interval="${14:-3600}" rank_probes="${15:-5}" speed_kb="${16:-0}"
     [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$ ]] || error "Invalid failover name: ${name}"
     [[ "$listen_port" =~ ^[0-9]{1,5}$ ]] && [ "$listen_port" -ge 1 ] && [ "$listen_port" -le 65535 ] || error "Invalid listen port: ${listen_port}"
     [ "$mode" = "ordered" ] || [ "$mode" = "lowest_latency" ] || [ "$mode" = "smart" ] || error "Mode must be ordered, lowest_latency, or smart."
     [ "$probe_mode" = "e2e" ] || [ "$probe_mode" = "echo" ] || [ "$probe_mode" = "tcp" ] || error "probe_mode must be e2e, echo, or tcp."
-    install_failover_script
+    if [ -n "${9:-}" ]; then
+        warn "Passing Telegram token as CLI argument exposes it in process listings; prefer DAGGER_TG_TOKEN env var."
+    fi
+    local py_bin existing_port=""
+    py_bin=$(command -v python3 || true)
+    [ -n "$py_bin" ] && [ -x "$py_bin" ] || error "python3 is required for failover watchdog."
+    if [ -f "${CONFIG_DIR}/failover-${name}.json" ]; then
+        existing_port=$("$py_bin" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("listen_port",""))' "${CONFIG_DIR}/failover-${name}.json" 2>/dev/null || true)
+    fi
+    if [ "$existing_port" != "$listen_port" ] && SERVICE_NAME="dagger-failover-${name}" check_port_occupied "$listen_port"; then
+        error "Listen port ${listen_port} is already occupied (${_DC_PORT_REASON:-busy on host})."
+    fi
     mkdir -p "$CONFIG_DIR" "$FAILOVER_STATE_DIR"
     local cfg="${CONFIG_DIR}/failover-${name}.json"
     local unit="dagger-failover-${name}.service"
@@ -9021,54 +9380,82 @@ failover_create() {
     FO_INT="$interval" FO_DOWN="$down_after" FO_UP="$up_after" FO_FB="$failback_sec" \
     FO_TG_TOK="$tg_token" FO_TG_CHAT="$tg_chat" FO_PMODE="$probe_mode" FO_PEXP="$probe_expect" FO_PTMO="$probe_timeout" \
     FO_RINT="$rank_interval" FO_RPRB="$rank_probes" FO_SPKB="$speed_kb" FO_CFG="$cfg" \
-    python3 - <<'PY'
+    "$py_bin" - <<'PY' || error "Invalid failover parameters; nothing installed."
 import json, os, sys
+
+def parse_host_port(addr: str):
+    a = addr.strip()
+    if not a:
+        raise ValueError("empty address")
+    if a.startswith("["):
+        if "]:" not in a:
+            raise ValueError(f"invalid IPv6 address (expected [addr]:port): {a}")
+        host, port_s = a[1:].split("]:", 1)
+    elif a.count(":") == 1:
+        host, port_s = a.rsplit(":", 1)
+    elif ":" not in a:
+        host, port_s = "127.0.0.1", a
+    else:
+        raise ValueError(f"unbracketed IPv6 address (use [addr]:port): {a}")
+    host = host.strip() or "127.0.0.1"
+    port = int(port_s.strip())
+    if not (1 <= port <= 65535):
+        raise ValueError(f"bad port {port}")
+    return host, port
+
 e = os.environ
 backends = []
 for raw in e["FO_CSV"].split(","):
     s = raw.strip()
     if not s:
         continue
+    speed_addr = ""
+    if "@" in s:
+        s, speed_raw = s.split("@", 1)
+        sh, sp = parse_host_port(speed_raw)
+        speed_addr = f"[{sh}]:{sp}" if ":" in sh else f"{sh}:{sp}"
     if "=" in s:
         label, addr = s.split("=", 1)
     else:
         label, addr = "", s
-    if ":" in addr:
-        host, port_s = addr.rsplit(":", 1)
-    else:
-        host, port_s = "127.0.0.1", addr
-    host = host.strip() or "127.0.0.1"
-    port = int(port_s.strip())
-    assert 1 <= port <= 65535, f"bad port {port}"
-    label = label.strip() or f"{host}:{port}"
-    backends.append({"label": label, "host": host, "port": port})
-assert len(backends) >= 2, "Need at least 2 backends for failover"
+    host, port = parse_host_port(addr)
+    disp = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    label = label.strip() or disp
+    entry = {"label": label, "host": host, "port": port}
+    if speed_addr:
+        entry["speed_addr"] = speed_addr
+    backends.append(entry)
+if len(backends) < 2:
+    raise ValueError("Need at least 2 backends for failover")
 doc = {
     "name": e["FO_NAME"],
     "listen_host": "0.0.0.0",
     "listen_port": int(e["FO_PORT"]),
     "mode": e["FO_MODE"],
-    "interval_sec": float(e["FO_INT"]),
-    "probe_timeout_sec": float(e.get("FO_PTMO", "2.5") or "2.5"),
+    "interval_sec": max(1.0, float(e["FO_INT"])),
+    "probe_timeout_sec": max(0.5, float(e.get("FO_PTMO", "2.5") or "2.5")),
     "probe_mode": e.get("FO_PMODE", "e2e") or "e2e",
     "probe_expect": e.get("FO_PEXP", ""),
-    "rank_interval_sec": float(e.get("FO_RINT", "3600") or "3600"),
-    "rank_probes": int(e.get("FO_RPRB", "5") or "5"),
+    "rank_interval_sec": max(30.0, float(e.get("FO_RINT", "3600") or "3600")),
+    "rank_probes": max(3, min(15, int(e.get("FO_RPRB", "5") or "5"))),
     "min_score_delta": 5.0,
-    "speed_kb": int(e.get("FO_SPKB", "0") or "0"),
-    "down_after": int(e["FO_DOWN"]),
-    "up_after": int(e["FO_UP"]),
-    "failback_sec": float(e["FO_FB"]),
+    "speed_kb": max(0, min(1024, int(e.get("FO_SPKB", "0") or "0"))),
+    "down_after": max(1, int(e["FO_DOWN"])),
+    "up_after": max(1, int(e["FO_UP"])),
+    "failback_sec": max(0.0, float(e["FO_FB"])),
     "state_file": f"/var/lib/dagger-failover/{e['FO_NAME']}.json",
     "telegram_bot_token": e.get("FO_TG_TOK", ""),
     "telegram_chat_id": e.get("FO_TG_CHAT", ""),
     "backends": backends,
 }
-with open(e["FO_CFG"], "w", encoding="utf-8") as f:
+tmp = e["FO_CFG"] + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
     json.dump(doc, f, indent=2)
     f.write("\n")
-os.chmod(e["FO_CFG"], 0o600)
+os.chmod(tmp, 0o600)
+os.replace(tmp, e["FO_CFG"])
 PY
+    install_failover_script
     cat > "${SYSTEMD_DIR}/${unit}" << EOF
 [Unit]
 Description=Dagger Tunnel Failover Watchdog (${name})
@@ -9079,7 +9466,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 ${FAILOVER_SCRIPT} ${cfg}
+ExecStart=${py_bin} ${FAILOVER_SCRIPT} ${cfg}
 Restart=always
 RestartSec=3
 TimeoutStopSec=10
@@ -9103,7 +9490,7 @@ EOF
 }
 
 failover_status() {
-    local filter="${1:-}" found=0 f name unit st
+    local filter="${1:-}" found=0 f name unit st sf
     for f in "${CONFIG_DIR}"/failover-*.json; do
         [ -f "$f" ] || continue
         name=$(basename "$f" .json)
@@ -9112,13 +9499,29 @@ failover_status() {
         found=1
         unit="dagger-failover-${name}.service"
         st=$(systemctl is-active "$unit" 2>/dev/null || echo "inactive")
-        local sf="${FAILOVER_STATE_DIR}/${name}.json"
+        sf=$(python3 - "$f" "${FAILOVER_STATE_DIR}/${name}.json" <<'PY' 2>/dev/null || printf '%s\n' "${FAILOVER_STATE_DIR}/${name}.json"
+import json, sys
+try:
+    cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+    print(cfg.get("state_file") or sys.argv[2])
+except Exception:
+    print(sys.argv[2])
+PY
+)
         ui_box_top "Failover: ${name}" "$st"
         if [ -f "$sf" ]; then
             python3 - "$sf" <<'PY'
 import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-print(f"  Listen   : {d.get('listen')}  |  Mode: {d.get('mode')}  |  Probe: {d.get('probe_mode', 'tcp')}")
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        d = json.load(fh)
+except Exception as exc:
+    print(f"  [WARN] Could not read state file: {type(exc).__name__}")
+    sys.exit(0)
+if not isinstance(d, dict):
+    print("  [WARN] Invalid state file format.")
+    sys.exit(0)
+print(f"  Listen   : {d.get('listen')}  |  Mode: {d.get('mode')}  |  Probe: {d.get('probe_mode', 'tcp')}  |  Conns: {d.get('active_conns', 0)}")
 print(f"  Active   : #{d.get('active_index',0)+1} {d.get('active_label')}  |  Switches: {d.get('total_switches',0)}")
 if d.get("last_switch_at"):
     print(f"  Last Sw  : {d.get('last_switch_at')} ({d.get('last_switch_reason')})")
@@ -9220,10 +9623,24 @@ failover_cli() {
             ;;
         rank)
             [ -n "${1:-}" ] || error "Usage: dagger --failover rank <name>"
-            local unit="dagger-failover-${1}.service"
+            local rname="$1"
+            [[ "$rname" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$ ]] || error "Invalid failover name: ${rname}"
+            local cfg="${CONFIG_DIR}/failover-${rname}.json"
+            local unit="dagger-failover-${rname}.service"
+            [ -f "$cfg" ] || error "Failover '${rname}' not found."
+            local cur_mode
+            cur_mode=$(python3 - "$cfg" <<'PY' 2>/dev/null || echo ""
+import json, sys
+try:
+    print(json.load(open(sys.argv[1], encoding="utf-8")).get("mode", ""))
+except Exception:
+    print("")
+PY
+)
+            [ "$cur_mode" = "smart" ] || error "Failover '${rname}' is in mode='${cur_mode:-unknown}'; re-rank only runs in mode='smart'."
             systemctl is-active --quiet "$unit" || error "${unit} is not active."
             systemctl kill -s SIGUSR1 "$unit"
-            ok "Triggered immediate quality re-rank on ${1}."
+            ok "Triggered immediate quality re-rank on ${rname}."
             ;;
         remove|rm|del)
             [ -n "${1:-}" ] || error "Usage: dagger --failover remove <name>"
@@ -9253,23 +9670,35 @@ failover_menu() {
     ask fc "Choice" "2"
     case "$fc" in
         1)
-            local fn fp fb fm fi fd fu ff ftt ftc fpm fri
+            local fn fp fb fm fi fd fu ff ftt ftc fpm fpe fri fsp ovr
             ask fn "Failover name (e.g. main)" "main"
+            if [ -f "${CONFIG_DIR}/failover-${fn}.json" ]; then
+                warn "Failover '${fn}' already exists (${CONFIG_DIR}/failover-${fn}.json)."
+                ask ovr "Overwrite existing failover '${fn}'? (y/n)" "n"
+                [ "$ovr" = "y" ] || [ "$ovr" = "Y" ] || { info "Cancelled."; return 0; }
+            fi
             ask_free_port fp "Public failover listen port (users connect here)" 2090 1 65535 normal
             info "Enter backends in priority order, comma-separated."
             info "Example: gre2073=127.0.0.1:2073,ipip2074=127.0.0.1:2074,icmp2053=127.0.0.1:2053"
+            info "Optional speed probe endpoint: label=host:port@speed_host:speed_port"
             ask_required fb "Backends"
             ask fm "Mode (smart / ordered / lowest_latency)" "smart"
             ask fpm "Probe mode (e2e=anti-DPI / echo / tcp)" "e2e"
+            fpe=""
+            if [ "$fpm" = "echo" ] || [ "$fpm" = "e2e" ]; then
+                ask fpe "Optional probe_expect substring (blank = any reply; set for strict anti-DPI)" ""
+            fi
             ask fi "Health probe interval seconds" "5"
             ask fd "Fail count before switch (down_after)" "2"
             ask fu "Pass count before UP (up_after)" "2"
             ask ff "Failback cooldown seconds" "30"
             ask fri "Smart re-rank interval seconds (3600 = 1h)" "3600"
+            ask fsp "Optional micro-speed test KB (0 = disabled)" "0"
             ask ftt "Optional Telegram bot token (blank = off)" ""
             ftc=""
             [ -n "$ftt" ] && ask ftc "Telegram chat ID" ""
-            failover_create "$fn" "$fp" "$fb" "$fm" "$fi" "$fd" "$fu" "$ff" "$ftt" "$ftc" "$fpm" "" "2.5" "$fri" "5" "0"
+            DAGGER_TG_TOKEN="$ftt" DAGGER_TG_CHAT="$ftc" \
+                failover_create "$fn" "$fp" "$fb" "$fm" "$fi" "$fd" "$fu" "$ff" "" "" "$fpm" "$fpe" "2.5" "$fri" "5" "$fsp"
             ;;
         2) failover_status ;;
         3)
@@ -9451,8 +9880,12 @@ case "${1:-}" in
         ;;
 esac
 
-if [ "${1:-}" != "--health" ] && [ "${1:-}" != "--mss-clamp" ] && [ "${1:-}" != "--failover" ]; then
-    ensure_runtime_dependencies
+if [ "${1:-}" != "--health" ] && [ "${1:-}" != "--mss-clamp" ]; then
+    if [ "${1:-}" = "--failover" ]; then
+        command -v python3 >/dev/null 2>&1 || ensure_runtime_dependencies
+    else
+        ensure_runtime_dependencies
+    fi
 fi
 
 if [ "${1:-}" = "--pair" ]; then

@@ -91,6 +91,8 @@ main() {
         mv -f "${stage}/SHA256SUMS" "${INSTALL_DIR}/SHA256SUMS"
     elif [ ! -f "$INSTALL_DIR/SHA256SUMS" ]; then
         fail "Failed to download SHA256SUMS"
+    else
+        log "[WARN] Failed to download remote SHA256SUMS — verifying against existing local manifest (may be stale)."
     fi
 
     (cd "$INSTALL_DIR" && sha256sum -c SHA256SUMS >/dev/null 2>&1) || fail "Checksum verification failed."

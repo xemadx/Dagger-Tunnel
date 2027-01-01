@@ -539,7 +539,14 @@ def build_gost_config(role, spec, ctx):
     def tls_block():
         if not is_tls:
             return []
+        # NOTE: self-signed cert compatibility — do not force secure: true without CA pinning.
         return ["              tls:", "                secure: false"]
+
+    def fmt_hp(host, port):
+        h = str(host).strip()
+        if h.startswith("[") and h.endswith("]"):
+            h = h[1:-1]
+        return f"[{h}]:{port}" if ":" in h else f"{h}:{port}"
 
     if role == "server":
         if rev:
@@ -577,7 +584,7 @@ def build_gost_config(role, spec, ctx):
                 "      - name: hop-exit",
                 "        nodes:",
                 "          - name: exit",
-                f'            addr: "{ctx["client_ip"]}:{tport}"',
+                f'            addr: "{fmt_hp(ctx["client_ip"], tport)}"',
                 "            connector:",
                 "              type: relay",
                 "              auth:",
@@ -607,7 +614,7 @@ def build_gost_config(role, spec, ctx):
                 "      - name: hop-entry",
                 "        nodes:",
                 "          - name: entry",
-                f'            addr: "{ctx["server_ip"]}:{tport}"',
+                f'            addr: "{fmt_hp(ctx["server_ip"], tport)}"',
                 "            connector:",
                 "              type: relay",
                 "              auth:",
@@ -1310,13 +1317,15 @@ class CoreRunner:
             "TCP forwarder listening",
             "client IPv4:",
             "scepter: channel up",
+            "listening on ",
         )
         wattun_up_re = re.compile(r"\bwattun\s+\S+\s+up\b")
+        gost_ready_re = re.compile(r'"msg"\s*:\s*"listening on ')
         while time.monotonic() < deadline:
             if not self.is_alive():
                 return False
             tail = self.read_log_tail()
-            if any(m in tail for m in ready_markers) or wattun_up_re.search(tail):
+            if any(m in tail for m in ready_markers) or wattun_up_re.search(tail) or gost_ready_re.search(tail):
                 time.sleep(0.25)
                 return self.is_alive()
             time.sleep(0.1)
@@ -1347,9 +1356,32 @@ class CoreRunner:
             return ""
         err_lines = [
             ln for ln in lines
-            if any(k in ln for k in ("[FATAL]", "[ERROR]", "failed to", "encountered an error", "validation failed", "no reply from the server", "unknown key", "bind:", "permission denied", "address already in use"))
+            if any(k in ln for k in (
+                "[FATAL]",
+                "[ERROR]",
+                '"level":"error"',
+                '"level":"fatal"',
+                '"level": "error"',
+                '"level": "fatal"',
+                "failed to",
+                "encountered an error",
+                "validation failed",
+                "no reply from the server",
+                "unknown key",
+                "bind:",
+                "permission denied",
+                "address already in use",
+            ))
         ]
         chosen = err_lines[-1] if err_lines else lines[-1]
+        if chosen.startswith("{") and chosen.endswith("}"):
+            try:
+                j = json.loads(chosen)
+                if isinstance(j, dict) and j.get("msg"):
+                    lvl = str(j.get("level", "")).upper()
+                    chosen = f"[{lvl}] {j['msg']}" if lvl else str(j["msg"])
+            except ValueError:
+                pass
         chosen = re.sub(r"^\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\s+", "", chosen)
         return chosen[-max_chars:]
 

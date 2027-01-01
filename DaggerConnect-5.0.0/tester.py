@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real end-to-end DaggerConnect v5.0.0 tunnel tester and benchmark suite."""
+"""Real end-to-end Dagger Tunnel tester and benchmark suite."""
 
 import argparse
 import base64
@@ -1690,7 +1690,7 @@ def print_scoreboard(results):
         cprint(f"  {C_BORDER}{B_V}{NC}{p0}{sep}{p1}{sep}{p2}{C_BORDER}{B_V}{NC}")
 
     cprint("")
-    box_top("DAGGER TUNNEL - REAL END-TO-END TUNNEL REPORT", "v5.0.0", width=box_w)
+    box_top("DAGGER TUNNEL - REAL END-TO-END TUNNEL REPORT", "Benchmark", width=box_w)
     box_bottom(width=box_w)
     tbl_border(B_TL, B_T_DN, B_TR)
     tbl_row([
@@ -2647,7 +2647,7 @@ def run_client_mode(args):
     except KeyboardInterrupt:
         cprint(f"\n  {YELLOW}Test aborted by user.{NC}")
         try:
-            api_call(base_url, "/stop_server", token, method="POST", payload={}, timeout=5)
+            api_call(base_url, "/stop_server", token, method="POST", payload={}, timeout=5, tls_fp=tls_fp)
         except Exception:
             pass
     finally:
@@ -2660,7 +2660,7 @@ def run_client_mode(args):
 
 
 def main():
-    p = argparse.ArgumentParser(description="DaggerConnect real end-to-end tunnel tester")
+    p = argparse.ArgumentParser(description="Dagger Tunnel real end-to-end tunnel tester")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     ps = sub.add_parser("server")

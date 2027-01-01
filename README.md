@@ -1,6 +1,6 @@
-# DaggerConnect v5.0.0 (Offline Bundle)
+# Dagger Tunnel
 
-نصب و راه‌اندازی سریع **DaggerConnect v5.0.0** روی سرورهای لینوکس (`x86_64` / `amd64`) با یک دستور `bash`.
+نصب و راه‌اندازی سریع **Dagger Tunnel** روی سرورهای لینوکس (`x86_64` / `amd64`) با یک دستور `bash`.
 
 ## نصب سریع روی سرور (One-line Install)
 
@@ -53,3 +53,9 @@ dagger
 ### بهینه‌سازی سرور (گزینه `13` / `dagger --optimize`)
 
 گزینه **`[13] Optimize Server (BBR/FQ)`** (برگرفته از `optimize` در `BackPack`) تنظیمات کرنل را در `/etc/sysctl.d/zz-dagger-optimize.conf` (پایدار پس از ریبوت و جلوتر از `99-sysctl.conf`) و محدودیت فایل‌ها را در `/etc/security/limits.d/99-dagger.conf` (`1048576`) اعمال می‌کند: `BBR` + `fq`، بافرهای `256MB`، `tcp_notsent_lowat=131072`، `tcp_fastopen=3`، `tcp_mtu_probing=1`، `tcp_slow_start_after_idle=0`، `ip_local_port_range=32768 60999`، رزرو خودکار پورت‌های فعال در `ip_local_reserved_ports` و تشخیص فایل‌های sysctl تداخلی.
+
+### ابزارهای عملیاتی اضافه (برگرفته از امکانات کاربردی BackPack)
+- **`[13] Optimize Server` (`dagger --optimize`):** تنظیمات `BBR` + `fq`، بافرهای `256MB`، `tcp_notsent_lowat=131072`، `ip_local_port_range=32768 60999`، رزرو خودکار پورت‌های فعال و بررسی فایل‌های sysctl تداخلی.
+- **`[14] Health Check` (`dagger --health`):** داشبورد سلامت کرنل، چک‌سام `SHA256SUMS`، وضعیت تمام سرویس‌ها (restart count، مصرف رم) و اسکن خودکار لاگ برای خطاهای DPI (`NO-REPLY/DPI`، `PORT-BUSY`، `STARTUP-FAIL`).
+- **`[15] Backup & Restore` (`dagger --backup` / `dagger --restore <file>`):** بکاپ فشرده و امن (`chmod 600`) در `/root/dagger-backups/` شامل تمام کانفیگ‌ها، سرویس‌ها و تنظیمات بهینه‌سازی، به همراه بازیابی ایمن.
+- **`[16] TCP MSS Clamp` (`dagger --mss-clamp on|off|status`):** تنظیم خودکار `TCPMSS --clamp-mss-to-pmtu` برای رفع گیرکردن هندشیک TLS روی تانل‌های لایه ۳ با PMTU پایین‌تر از `1500`.

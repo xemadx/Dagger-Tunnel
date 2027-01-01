@@ -74,7 +74,7 @@ main() {
     stage="$(mktemp -d "${INSTALL_DIR}/.download.XXXXXX")"
     trap 'rm -rf -- "$stage"' EXIT
 
-    log "Checking DaggerConnect v5.0.0 bundle..."
+    log "Checking Dagger Tunnel bundle..."
     if download_file "${REPO_RAW_BASE}/SHA256SUMS" "${stage}/SHA256SUMS"; then
         local f expected actual
         for f in "${FILES[@]}"; do

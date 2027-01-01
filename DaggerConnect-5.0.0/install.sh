@@ -373,12 +373,11 @@ ui_accent_bar() {
 }
 
 show_patch_notice() {
-    printf '  %b%s%b %bPatched By @CyberPatcher%b\n' "$C_ACCENT2" "$SYM_DIA" "$NC" "$C_MUTED" "$NC"
+    printf '  %b%s%b %bDagger Tunnel%b\n' "$C_ACCENT2" "$SYM_DIA" "$NC" "$C_MUTED" "$NC"
 }
 
 show_branding() {
-    printf '  %b%s DAGGER TUNNEL%b %bv5.0.0%b  %b|%b  %bPatched By @CyberPatcher%b\n' \
-        "$C_TITLE" "$SYM_DIA" "$NC" "$C_ACCENT" "$NC" "$C_MUTED" "$NC" "$C_ACCENT2" "$NC"
+    printf '  %b%s DAGGER TUNNEL%b\n' "$C_TITLE" "$SYM_DIA" "$NC"
 }
 
 info()  { printf '  %b%s%b %s\n' "$C_MUTED" "$SYM_PTR" "$NC" "$*"; }
@@ -397,7 +396,7 @@ error() {
 
 hr() {
     echo ""
-    ui_box_top "DAGGER TUNNEL" "@CyberPatcher ${SYM_SEP} v5.0.0"
+    ui_box_top "DAGGER TUNNEL" "amd64"
     ui_box_line "${C_WHITE}${*}${NC}"
     ui_box_bottom
     echo ""
@@ -1819,6 +1818,256 @@ PY
     fi
 }
 
+
+health_check() {
+    hr "Dagger Tunnel — Health Check"
+    echo ""
+
+    step "System & Kernel Tuning"
+    local cc qd lowat rmem wmem prange resv nfile
+    cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "?")
+    qd=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "?")
+    lowat=$(sysctl -n net.ipv4.tcp_notsent_lowat 2>/dev/null || echo "?")
+    rmem=$(sysctl -n net.core.rmem_max 2>/dev/null || echo "?")
+    wmem=$(sysctl -n net.core.wmem_max 2>/dev/null || echo "?")
+    prange=$(sysctl -n net.ipv4.ip_local_port_range 2>/dev/null | tr '\t' ' ' || echo "?")
+    resv=$(sysctl -n net.ipv4.ip_local_reserved_ports 2>/dev/null || echo "")
+    nfile=$(ulimit -n 2>/dev/null || echo "?")
+
+    ui_box_top "Kernel & Limits" "$(hostname 2>/dev/null || echo host)"
+    ui_box_kv "BBR / Qdisc" "${cc} / ${qd}" "$([ "$cc" = "bbr" ] && echo "$C_OK" || echo "$C_WARN")" 16
+    ui_box_kv "rmem / wmem" "${rmem} / ${wmem}" "$C_ACCENT" 16
+    ui_box_kv "notsent_lowat" "${lowat}" "$([ "$lowat" = "131072" ] && echo "$C_OK" || echo "$C_WARN")" 16
+    ui_box_kv "Ephemeral" "${prange}" "$C_WHITE" 16
+    ui_box_kv "Reserved Ports" "${resv:-none}" "$C_GOLD" 16
+    ui_box_kv "Open Files" "${nfile}" "$C_WHITE" 16
+    local mss_on="off"
+    if command -v iptables >/dev/null 2>&1 && iptables -t mangle -S 2>/dev/null | grep -q 'dagger-mss-clamp'; then
+        mss_on="on (TCPMSS clamp-to-pmtu)"
+    fi
+    ui_box_kv "MSS Clamp" "${mss_on}" "$([ "$mss_on" = "off" ] && echo "$C_MUTED" || echo "$C_OK")" 16
+    ui_box_bottom
+
+    if [ "$cc" != "bbr" ] || [ "$lowat" != "131072" ] || [ "$prange" != "32768 60999" ]; then
+        warn "Server is not fully optimized — run option [13] Optimize Server (or: dagger --optimize)."
+    fi
+
+    echo ""
+    step "Bundle & Binary Integrity"
+    if [ -f "$BUNDLE_DIR/SHA256SUMS" ]; then
+        if (cd "$BUNDLE_DIR" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
+            ok "Bundle checksums OK (${BUNDLE_DIR})"
+        else
+            warn "Checksum mismatch detected in ${BUNDLE_DIR} — run option [12] Update Panel & Core."
+        fi
+    fi
+    for _b in "$LAUNCHER:DaggerLauncher" "$WATTUN_BIN:WatTunnel" "$PAQET_BIN:quantom-paqet-x"; do
+        local _bp="${_b%%:*}" _bn="${_b##*:}"
+        if [ -x "$_bp" ]; then
+            ok "${_bn}: installed (${_bp})"
+        else
+            info "${_bn}: not installed"
+        fi
+    done
+
+    echo ""
+    step "Active Tunnel Services & DPI Log Scan"
+    local -a svcs=()
+    mapfile -t svcs < <(list_services 2>/dev/null || true)
+    if [ ${#svcs[@]} -eq 0 ]; then
+        info "No Dagger Tunnel services configured yet."
+        return 0
+    fi
+    local svc st nrest mem_kb log_tail flags
+    for svc in "${svcs[@]}"; do
+        st=$(systemctl is-active "$svc" 2>/dev/null || echo "unknown")
+        nrest=$(systemctl show -p NRestarts --value "$svc" 2>/dev/null || echo "0")
+        local main_pid
+        main_pid=$(systemctl show -p MainPID --value "$svc" 2>/dev/null || echo "0")
+        mem_kb="0"
+        if [ "${main_pid:-0}" -gt 0 ] && [ -r "/proc/${main_pid}/status" ]; then
+            mem_kb=$(awk '/VmRSS:/ {print $2; exit}' "/proc/${main_pid}/status" 2>/dev/null || echo "0")
+        fi
+        log_tail=$(journalctl -u "$svc" -n 40 --no-pager 2>/dev/null || true)
+        flags=""
+        printf '%s' "$log_tail" | grep -q 'no reply from the server' && flags="${flags} [NO-REPLY/DPI]"
+        printf '%s' "$log_tail" | grep -q 'startup check failed' && flags="${flags} [STARTUP-FAIL]"
+        printf '%s' "$log_tail" | grep -q 'address already in use' && flags="${flags} [PORT-BUSY]"
+        printf '%s' "$log_tail" | grep -q 'permission denied' && flags="${flags} [PERM-ERR]"
+        if [ "$st" = "active" ] && [ -z "$flags" ]; then
+            ok "${svc}: active | restarts=${nrest} | rss=$(( ${mem_kb:-0} / 1024 ))MB"
+        else
+            warn "${svc}: ${st} | restarts=${nrest} | rss=$(( ${mem_kb:-0} / 1024 ))MB${flags}"
+        fi
+    done
+
+    echo ""
+    step "Sysctl Shadow Check (boot persistence)"
+    if [ -f /etc/sysctl.d/zz-dagger-optimize.conf ]; then
+        python3 - <<'PY'
+import os
+owned = "/etc/sysctl.d/zz-dagger-optimize.conf"
+check_keys = {
+    "net.ipv4.tcp_congestion_control": "bbr",
+    "net.core.default_qdisc": "fq",
+    "net.ipv4.ip_local_port_range": "32768 60999",
+    "net.ipv4.tcp_notsent_lowat": "131072",
+}
+dirs = ["/etc/sysctl.d", "/run/sysctl.d", "/usr/local/lib/sysctl.d", "/usr/lib/sysctl.d", "/lib/sysctl.d"]
+by_name = {}
+for d in dirs:
+    if not os.path.isdir(d): continue
+    for fn in os.listdir(d):
+        if fn.endswith(".conf") and fn not in by_name:
+            by_name[fn] = os.path.join(d, fn)
+files = [by_name[n] for n in sorted(by_name)] + ["/etc/sysctl.conf"]
+last = {}
+for f in files:
+    if not os.path.isfile(f): continue
+    for ln in open(f, encoding="utf-8", errors="ignore"):
+        ln = ln.strip()
+        if not ln or ln[0] in "#;" or "=" not in ln: continue
+        k, v = ln.lstrip("-").split("=", 1)
+        k = k.strip().replace("/", ".")
+        if k in check_keys:
+            last[k] = (f, " ".join(v.split()))
+bad = 0
+for k, want in check_keys.items():
+    f, v = last.get(k, ("", ""))
+    if f and f != owned and v != want:
+        print(f"  ! SHADOW: {k} = {v!r} in {f}")
+        bad += 1
+if bad == 0:
+    print("  + No sysctl shadow conflicts detected.")
+PY
+    else
+        info "Optimize has not been run yet (/etc/sysctl.d/zz-dagger-optimize.conf missing)."
+    fi
+}
+
+backup_create() {
+    local bk_dir="/root/dagger-backups" ts archive
+    mkdir -p "$bk_dir"
+    chmod 700 "$bk_dir"
+    ts=$(date -u +%Y%m%d-%H%M%S)
+    archive="${bk_dir}/dagger-backup-${ts}.tar.gz"
+    local -a items=()
+    [ -d "$CONFIG_DIR" ] && items+=("$CONFIG_DIR")
+    local svc
+    while IFS= read -r svc; do
+        [ -f "${SYSTEMD_DIR}/${svc}" ] && items+=("${SYSTEMD_DIR}/${svc}")
+    done < <(list_services 2>/dev/null || true)
+    [ -f /etc/sysctl.d/zz-dagger-optimize.conf ] && items+=("/etc/sysctl.d/zz-dagger-optimize.conf")
+    [ -f /etc/security/limits.d/99-dagger.conf ] && items+=("/etc/security/limits.d/99-dagger.conf")
+    if [ ${#items[@]} -eq 0 ]; then
+        warn "Nothing to back up yet."
+        return 0
+    fi
+    tar -czf "$archive" "${items[@]}" 2>/dev/null || error "Backup archive creation failed."
+    chmod 600 "$archive"
+    ok "Backup created: ${archive}"
+    info "Included: ${#items[@]} path(s)"
+}
+
+backup_restore() {
+    local target="${1:-}" bk_dir="/root/dagger-backups"
+    if [ -z "$target" ]; then
+        if [ ! -d "$bk_dir" ]; then
+            warn "No backups found in ${bk_dir}."
+            return 0
+        fi
+        local -a bks=()
+        mapfile -t bks < <(ls -1t "${bk_dir}"/dagger-backup-*.tar.gz 2>/dev/null || true)
+        if [ ${#bks[@]} -eq 0 ]; then
+            warn "No backups found in ${bk_dir}."
+            return 0
+        fi
+        local idx=1 f
+        for f in "${bks[@]}"; do
+            printf '  %s[%d]%s %s\n' "$C_GOLD" "$idx" "$NC" "$f"
+            idx=$((idx + 1))
+        done
+        local pick
+        ask pick "Select backup number to restore (0 = cancel)" "0"
+        if ! [[ "$pick" =~ ^[0-9]+$ ]] || [ "$pick" -lt 1 ] || [ "$pick" -gt "${#bks[@]}" ]; then
+            info "Cancelled."
+            return 0
+        fi
+        target="${bks[$((pick - 1))]}"
+    fi
+    [ -f "$target" ] || error "Backup file not found: ${target}"
+    tar -tzf "$target" >/dev/null 2>&1 || error "Backup archive is corrupted: ${target}"
+    warn "Will extract ${target} to / and reload systemd."
+    local confirm
+    ask confirm "Proceed with restore? (yes/no)" "no"
+    [ "$confirm" = "yes" ] || { info "Cancelled."; return 0; }
+    tar -xzpf "$target" -C / || error "Restore failed."
+    systemctl daemon-reload
+    [ -f /etc/sysctl.d/zz-dagger-optimize.conf ] && sysctl --system >/dev/null 2>&1 || true
+    ok "Backup restored from ${target}."
+    info "Restart services from menu [4] or systemctl restart <service>."
+}
+
+backup_menu() {
+    hr "Dagger Tunnel — Backup & Restore"
+    echo ""
+    ui_box_top "Backup & Restore" "1-2"
+    ui_box_line "  ${C_GOLD}1)${NC} ${C_WHITE}Create Backup${NC}   ${C_MUTED}(/root/dagger-backups/)${NC}"
+    ui_box_line "  ${C_GOLD}2)${NC} ${C_WHITE}Restore Backup${NC}  ${C_MUTED}(from archive)${NC}"
+    ui_box_bottom
+    echo ""
+    local bch
+    ask bch "Choice" "1"
+    case "$bch" in
+        1) backup_create ;;
+        2) backup_restore ;;
+        *) info "Cancelled." ;;
+    esac
+}
+
+mss_clamp_apply() {
+    local mode="${1:-status}"
+    command -v iptables >/dev/null 2>&1 || { warn "iptables is not installed."; return 1; }
+    local rule_on=0
+    iptables -t mangle -S 2>/dev/null | grep -q 'dagger-mss-clamp' && rule_on=1
+    case "$mode" in
+        on)
+            iptables -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN -m comment --comment "dagger-mss-clamp" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || \
+                iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -m comment --comment "dagger-mss-clamp" -j TCPMSS --clamp-mss-to-pmtu
+            iptables -t mangle -C POSTROUTING -p tcp --tcp-flags SYN,RST SYN -m comment --comment "dagger-mss-clamp" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || \
+                iptables -t mangle -A POSTROUTING -p tcp --tcp-flags SYN,RST SYN -m comment --comment "dagger-mss-clamp" -j TCPMSS --clamp-mss-to-pmtu
+            ok "TCP MSS clamp enabled (FORWARD + POSTROUTING)."
+            ;;
+        off)
+            while iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -m comment --comment "dagger-mss-clamp" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+            while iptables -t mangle -D POSTROUTING -p tcp --tcp-flags SYN,RST SYN -m comment --comment "dagger-mss-clamp" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+            ok "TCP MSS clamp removed."
+            ;;
+        status|*)
+            if [ "$rule_on" -eq 1 ]; then
+                ok "TCP MSS clamp is ON (clamp-mss-to-pmtu)."
+            else
+                info "TCP MSS clamp is OFF."
+            fi
+            ;;
+    esac
+}
+
+mss_clamp_menu() {
+    hr "TCP MSS Clamp (Path-MTU Fix)"
+    echo ""
+    mss_clamp_apply status
+    echo ""
+    info "Useful for L3 tunnels (IPIP/GRE/SIT/ICMP) when PMTU < 1500 causes TLS stalls."
+    local ch
+    ask ch "Action: [on / off / cancel]" "on"
+    case "$ch" in
+        on|y|Y)  mss_clamp_apply on ;;
+        off|n|N) mss_clamp_apply off ;;
+        *)       info "Cancelled." ;;
+    esac
+}
+
 tune_network() {
     info "This core tunes kernel buffer/queue ceilings automatically at tunnel startup."
     info "Existing sysctl files, congestion control and interface queues are preserved."
@@ -1859,7 +2108,7 @@ download_latest_launcher() {
 
 
 ensure_launcher() {
-    info "Checking bundled offline build v5.0.0..."
+    info "Checking bundled Dagger Tunnel core..."
     download_latest_launcher || error "Bundled core installation failed."
     ok "Offline core ready: ${LAUNCHER}"
 }
@@ -2055,7 +2304,7 @@ update_panel() {
 
     if [ "$old_inst" != "$new_inst" ] || [ "$old_sums" != "$new_sums" ]; then
         echo ""
-        ok "DaggerConnect updated to the latest version!"
+        ok "Dagger Tunnel updated to the latest version!"
         info "Reloading into the updated panel..."
         pause
         exec bash "$BUNDLE_DIR/install.sh"
@@ -2095,7 +2344,7 @@ except (ValueError, TypeError) as exc:
 
 ask_version() {
     CHANNEL="offline"; VERSION="v5.0.0"
-    info "Pinned offline build v5.0.0; use the same build on BOTH peers."
+    info "Pinned Dagger Tunnel core; use the same build on BOTH peers."
 }
 
 ask_channel_manual() {
@@ -2149,8 +2398,8 @@ switch_channel() {
         pqv=$("$PAQET_BIN" version 2>/dev/null | awk '/^Version:/ {print $2; exit}')
         pqv="${pqv:-installed} (${PAQET_BIN})"
     fi
-    ui_box_top "Pinned Offline Bundle" "v5.0.0 ${SYM_SEP} amd64"
-    ui_box_kv "Build Channel" "offline (pinned v5.0.0)" "$C_WHITE" 16
+    ui_box_top "Dagger Tunnel Bundle" "amd64"
+    ui_box_kv "Build Channel" "offline (pinned)" "$C_WHITE" 16
     ui_box_kv "DaggerLauncher" "$lstatus" "$C_OK" 16
     ui_box_kv "quantom-paqet-x" "$pqv" "$C_ACCENT" 16
     local wtv="not installed"
@@ -4527,7 +4776,7 @@ EOF
         fi
         cat > "$SERVICE_FILE" << EOF
 [Unit]
-Description=DaggerConnect v5.0.0 (${SERVICE_NAME}) - quantom-paqet-x
+Description=Dagger Tunnel (${SERVICE_NAME}) - quantom-paqet-x
 Documentation=https://github.com/hanselime/paqet https://github.com/xemadx/DaggerConnect-5.0.0
 After=network-online.target
 Wants=network-online.target
@@ -4559,7 +4808,7 @@ EOF
     if [ "$TRANSPORT" = "wattun" ]; then
         cat > "$SERVICE_FILE" << EOF
 [Unit]
-Description=DaggerConnect v5.0.0 (${SERVICE_NAME}) - WatTunnel (${WATTUN_CARRIER})
+Description=Dagger Tunnel (${SERVICE_NAME}) - WatTunnel (${WATTUN_CARRIER})
 Documentation=https://github.com/JohnWatsoon/WatTunnel https://github.com/xemadx/DaggerConnect-5.0.0
 After=network-online.target
 Wants=network-online.target
@@ -4614,7 +4863,7 @@ PY
     fi
     cat > "$SERVICE_FILE" << EOF
 [Unit]
-Description=DaggerConnect v5.0.0 (${SERVICE_NAME}) - Patched By @CyberPatcher
+Description=Dagger Tunnel (${SERVICE_NAME})
 Documentation=https://t.me/CyberPatcher https://github.com/itsFLoKi/daggerConnect
 After=network-online.target
 Wants=network-online.target
@@ -5384,7 +5633,7 @@ install_client() {
 
 get_service_config_path() {
     local svc_name="${1%.service}" cfg=""
-    cfg=$(sed -n 's/^ExecStart=.* -c //p' "${SYSTEMD_DIR}/${svc_name}.service" 2>/dev/null | head -1)
+    cfg=$(sed -n 's/^ExecStart=.* -c\(onfig\)\? //p' "${SYSTEMD_DIR}/${svc_name}.service" 2>/dev/null | head -1)
     cfg="${cfg#"${cfg%%[![:space:]]*}"}"
     cfg="${cfg%"${cfg##*[![:space:]]}"}"
     if [[ "$cfg" == \"*\" ]] || [[ "$cfg" == \'*\' ]]; then
@@ -6093,9 +6342,9 @@ show_status() {
             [ -t 1 ] && { clear 2>/dev/null || true; }
             hr "Service Status"
             if [ "$shown_any" -eq 0 ]; then
-                warn "No DaggerConnect services found."
+                warn "No Dagger Tunnel services found."
             else
-                info "No remaining DaggerConnect services."
+                info "No remaining Dagger Tunnel services."
             fi
             return 0
         fi
@@ -6194,7 +6443,7 @@ uninstall() {
     mapfile -t SERVICES < <(list_services)
 
     if [ ${#SERVICES[@]} -eq 0 ]; then
-        warn "No DaggerConnect services found."
+        warn "No Dagger Tunnel services found."
         return
     fi
 
@@ -6239,7 +6488,7 @@ pick_service() {
     mapfile -t SERVICES < <(list_services)
 
     if [ ${#SERVICES[@]} -eq 0 ]; then
-        warn "No DaggerConnect services found."
+        warn "No Dagger Tunnel services found."
         return 1
     fi
 
@@ -6493,7 +6742,7 @@ linktest_run_core() {
             echo ""
             warn "The core version the launcher fetched does not include Link Test."
             if [ "$attempt" -eq 1 ]; then
-                info "Pick stable v4.2.8+ or beta v5.0.0+."
+                info "Using bundled Dagger Tunnel core."
                 ask_version "$role" "v5.0.0" "v4.2.8"
                 continue
             fi
@@ -7414,7 +7663,7 @@ show_banner() {
     fi
 
     echo ""
-    ui_box_top "CONTROL PANEL" "v5.0.0 ${SYM_SEP} amd64"
+    ui_box_top "DAGGER TUNNEL" "Control Panel ${SYM_SEP} amd64"
     if [ "$UI_UTF8" -eq 1 ]; then
         ui_box_center "${LOGO_D1}██████╗ ${NC}${LOGO_D2} █████╗  ${NC}${LOGO_D3} ██████╗ ${NC}${LOGO_D4} ██████╗ ${NC}${LOGO_D5}███████╗${NC}${LOGO_D6}██████╗ ${NC}"
         ui_box_center "${LOGO_D1}██╔══██╗${NC}${LOGO_D2}██╔══██╗ ${NC}${LOGO_D3}██╔════╝ ${NC}${LOGO_D4}██╔════╝ ${NC}${LOGO_D5}██╔════╝${NC}${LOGO_D6}██╔══██╗${NC}"
@@ -7428,7 +7677,7 @@ show_banner() {
         ui_box_center "${LOGO_D1}| |) | ${NC}${LOGO_D2}/ _ \\ ${NC}${LOGO_D3}| (_ |${NC}${LOGO_D4}| (_ |${NC}${LOGO_D5}| _| ${NC}${LOGO_D6}|   / ${NC}"
         ui_box_center "${LOGO_D1}|___/  ${NC}${LOGO_D2}/_/ \\_\\${NC}${LOGO_D3}\\___| ${NC}${LOGO_D4}\\___| ${NC}${LOGO_D5}|___|${NC}${LOGO_D6}|_|_\\ ${NC}"
     fi
-    ui_box_center "${LOGO_T1}T U N N E L${NC}  ${C_MUTED}${SYM_SEP}${NC}  ${C_ACCENT2}${SYM_DIA} Patched By @CyberPatcher${NC}  ${C_MUTED}${SYM_SEP}${NC}  ${C_ACCENT}v5.0.0${NC}"
+    ui_box_center "${LOGO_T1}T U N N E L${NC}  ${C_MUTED}${SYM_SEP}${NC}  ${C_ACCENT}Dagger Tunnel${NC}"
     ui_box_sep
     ui_box_center "${C_MUTED}IPv4:${NC} ${C_WHITE}${dash_ip}${NC}  ${C_MUTED}|${NC}  ${C_MUTED}Tunnels:${NC} ${svc_pill}  ${C_MUTED}|${NC}  ${C_MUTED}Core:${NC} ${core_pill}  ${C_MUTED}|${NC}  ${C_MUTED}Paqet:${NC} ${paqet_pill}  ${C_MUTED}|${NC}  ${C_MUTED}WatTun:${NC} ${wattun_pill}"
     ui_box_bottom
@@ -7445,21 +7694,22 @@ ui_menu_row() {
 show_menu() {
     {
         echo ""
-        ui_box_top "Command Center" "Select 0-13"
-        ui_menu_row "${C_ACCENT}${SYM_DIA} DEPLOY${NC}"                                        "${C_GOLD}${SYM_STAR} DIAGNOSE${NC}"
-        ui_menu_row "  ${C_GOLD}[ 1]${NC} ${C_WHITE}Install Server${NC}  ${C_MUTED}(Entry)${NC}"  "  ${C_GOLD}[11]${NC} ${C_WHITE}Tunnel Tester${NC}   ${C_ACCENT}(30 protos)${NC}"
-        ui_menu_row "  ${C_GOLD}[ 2]${NC} ${C_WHITE}Install Client${NC}  ${C_MUTED}(Exit)${NC}"   "${C_ACCENT2}${SYM_DIA} SYSTEM${NC}"
-        ui_menu_row "${C_ACCENT}${SYM_DIA} MANAGE${NC}"                                        "  ${C_GOLD}[ 8]${NC} ${C_WHITE}Remove Service${NC}"
-        ui_menu_row "  ${C_GOLD}[ 3]${NC} ${C_WHITE}Service Status${NC}  ${C_MUTED}(Panel)${NC}"  "  ${C_GOLD}[ 9]${NC} ${C_WHITE}Core Version${NC}"
-        ui_menu_row "  ${C_GOLD}[ 4]${NC} ${C_WHITE}Service Control${NC}"                         "  ${C_GOLD}[10]${NC} ${C_WHITE}Reinstall Core${NC}"
-        ui_menu_row "  ${C_GOLD}[ 5]${NC} ${C_WHITE}Edit Config${NC}"                             "  ${C_GOLD}[12]${NC} ${C_WHITE}Update Panel & Core${NC}"
-        ui_menu_row "${C_ACCENT}${SYM_DIA} LOGS${NC}"                                          "${C_MUTED}${SYM_DIA} SESSION${NC}"
-        ui_menu_row "  ${C_GOLD}[ 6]${NC} ${C_WHITE}Recent Logs${NC}     ${C_MUTED}(Last 80)${NC}" "  ${C_ERR}[ 0]${NC} ${C_MUTED}Exit Panel${NC}"
-        ui_menu_row "  ${C_GOLD}[ 7]${NC} ${C_WHITE}Live Logs${NC}       ${C_MUTED}(Follow)${NC}"  "  ${C_GOLD}[13]${NC} ${C_WHITE}Optimize Server${NC} ${C_OK}(BBR/FQ)${NC}"
+        ui_box_top "Dagger Tunnel" "Select 0-16"
+        ui_menu_row "${C_ACCENT}${SYM_DIA} DEPLOY${NC}"                                             "${C_GOLD}${SYM_STAR} DIAGNOSE & TUNE${NC}"
+        ui_menu_row "  ${C_GOLD}[ 1]${NC} ${C_WHITE}Install Server${NC}  ${C_MUTED}(Entry)${NC}"       "  ${C_GOLD}[11]${NC} ${C_WHITE}Tunnel Tester${NC}   ${C_ACCENT}(30 protos)${NC}"
+        ui_menu_row "  ${C_GOLD}[ 2]${NC} ${C_WHITE}Install Client${NC}  ${C_MUTED}(Exit)${NC}"        "  ${C_GOLD}[13]${NC} ${C_WHITE}Optimize Server${NC} ${C_OK}(BBR/FQ)${NC}"
+        ui_menu_row "${C_ACCENT}${SYM_DIA} MANAGE${NC}"                                             "  ${C_GOLD}[14]${NC} ${C_WHITE}Health Check${NC}    ${C_OK}(DPI/Sys)${NC}"
+        ui_menu_row "  ${C_GOLD}[ 3]${NC} ${C_WHITE}Service Status${NC}  ${C_MUTED}(Panel)${NC}"       "  ${C_GOLD}[15]${NC} ${C_WHITE}Backup/Restore${NC}"
+        ui_menu_row "  ${C_GOLD}[ 4]${NC} ${C_WHITE}Service Control${NC}"                              "  ${C_GOLD}[16]${NC} ${C_WHITE}TCP MSS Clamp${NC}"
+        ui_menu_row "  ${C_GOLD}[ 5]${NC} ${C_WHITE}Edit Config${NC}"                                  "${C_ACCENT2}${SYM_DIA} SYSTEM${NC}"
+        ui_menu_row "${C_ACCENT}${SYM_DIA} LOGS${NC}"                                               "  ${C_GOLD}[ 8]${NC} ${C_WHITE}Remove Service${NC}"
+        ui_menu_row "  ${C_GOLD}[ 6]${NC} ${C_WHITE}Recent Logs${NC}     ${C_MUTED}(Last 80)${NC}"      "  ${C_GOLD}[ 9]${NC} ${C_WHITE}Core Version${NC}"
+        ui_menu_row "  ${C_GOLD}[ 7]${NC} ${C_WHITE}Live Logs${NC}       ${C_MUTED}(Follow)${NC}"       "  ${C_GOLD}[10]${NC} ${C_WHITE}Reinstall Core${NC}"
+        ui_menu_row "  ${C_ERR}[ 0]${NC} ${C_MUTED}Exit Panel${NC}"                                      "  ${C_GOLD}[12]${NC} ${C_WHITE}Update Panel & Core${NC}"
         ui_box_bottom
         echo ""
     }
-    ask CHOICE "Select option [0-13]" ""
+    ask CHOICE "Select option [0-16]" ""
 }
 
 run_action() {
@@ -7491,6 +7741,26 @@ if [ "${1:-}" = "--optimize" ]; then
     optimize_server
     exit $?
 fi
+if [ "${1:-}" = "--health" ]; then
+    show_branding
+    health_check
+    exit $?
+fi
+if [ "${1:-}" = "--backup" ]; then
+    show_branding
+    backup_create
+    exit $?
+fi
+if [ "${1:-}" = "--restore" ]; then
+    show_branding
+    backup_restore "${2:-}"
+    exit $?
+fi
+if [ "${1:-}" = "--mss-clamp" ]; then
+    show_branding
+    mss_clamp_apply "${2:-status}"
+    exit $?
+fi
 
 while true; do
     clear 2>/dev/null || true
@@ -7512,6 +7782,9 @@ while true; do
         11) run_action linktest_menu ;;
         12) update_panel ;;
         13) run_action optimize_server ;;
+        14) run_action health_check ;;
+        15) run_action backup_menu ;;
+        16) run_action mss_clamp_menu ;;
         0) echo ""; ok "Goodbye from Dagger Tunnel."; echo ""; exit 0 ;;
         *) warn "Invalid choice: ${CHOICE}" ;;
     esac

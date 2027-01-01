@@ -594,7 +594,6 @@ def build_gost_config(role, spec, ctx):
                 f'    addr: "127.0.0.1:{int(ctx["map_bind"])}"',
                 "    handler:",
                 "      type: rtcp",
-                "      chain: dc-chain",
                 "    listener:",
                 "      type: rtcp",
                 "      chain: dc-chain",
